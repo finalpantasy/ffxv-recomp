@@ -166,6 +166,25 @@ terminator match. That was false — every probe below was needed to find the tr
 - **Watch for silently parallel work**: long-running sessions share `harness.c`. Before
   editing, re-read the region; FIX 18–22 landed mid-session from another lane.
 
+## 4b. The skip-list veto (staged functions are never stubs)
+
+A closure driver that auto-appends "unstageable" targets to a skip list will, over
+hundreds of rounds, accumulate **staged functions** — the staging set grows, a
+function that failed to lift on Monday has a body by Wednesday, but the skip entry
+remains and no-ops it. Consequences we hit:
+
+- a skipped run-once init guard (`0x2e2252c`) left its caller polling an unset flag
+  forever — a 5.5 GB log runaway;
+- a skipped singleton initializer (`0xfbe3430`) produced a null vtable → CFG/CRT
+  fetch fault.
+
+Rule: the skip predicate must **veto any staged RVA** (check both function tables at
+skip time; a staged body always beats a stale skip entry). Genuine mutation stubs are
+never staged, so the veto loses nothing. Same veto at every skip site: direct
+dispatch, initterm walks, decoded-pointer paths. This single guard replaced a whole
+maintenance category. (Cross-agent lane, task 008; raw notes in
+`analysis/cross-agent-mailbox/`.)
+
 ## 5. Where the march stands
 
 12,497 lifted functions staged into the runtime closure; startup walks the CRT, the
