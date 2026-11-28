@@ -9,3 +9,7 @@ __pycache__/
 *.bin
 *.dmp
 *.tmp
+
+# Local dynamic-analysis workspace: captures, vendored RE tools, venvs.
+# Contains runtime captures of the game and third-party binaries - never publish.
+tools/dynamic/

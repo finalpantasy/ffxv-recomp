@@ -44,6 +44,17 @@ ffxv_s.exe (Steam, x86-64 PE)
              virtual-file override layers, scripting hooks (future)
 ```
 
+## Denuvo runtime-interaction playbook
+
+`docs/denuvo-runtime-interaction-playbook.md` is a standalone, public writeup of the
+protection mechanics the runtime has to model (obfuscated `.link` import table, slot
+thunks, encrypted pointer tables, mutation stubs, the wrong-base composite pointer
+family), the threading bug class that only shows up under worker threads, and the
+"process died with no body" diagnostic playbook — including the mini-debugger in
+`tools/mini-debugger/` that catches `__fastfail` deaths a shell reports as exit 0.
+Written so other Denuvo-protected x64 recomp/emulation projects can recognize the same
+walls.
+
 ## Current state
 
 Verified, reproducible milestones (details in `AGENTS.md`):
