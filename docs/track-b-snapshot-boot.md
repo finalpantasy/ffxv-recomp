@@ -128,6 +128,25 @@ prototype that maps the regions and resumes at the captured contexts. This is
 the standard userspace-checkpoint approach (sogen lineage) and bypasses every
 startup-protection problem instead of solving them one at a time.
 
+## Assets complete: full checkpoint + live entry points (2026-11-30)
+
+- `analysis/ckpt-20261130/` — full checkpoint: **5,229,289,472 bytes in 10,242
+  regions + 137 thread CONTEXT records** (`tools/dynamic/checkpoint.py`; the
+  thread-open mask needs `0x005A`).
+- 14 threads carry live game return addresses on their stacks; one rich chain
+  (`0x45eed2 -> 0x49ad23 -> 0x4a09bf -> ...`) gives concrete late-phase entry
+  points. Disassembly confirms fully sane ordinary code with real call targets
+  (`call 0x23a01e0`, etc.) — the late image is a usable program.
+- Live-only lifts validate clean (`mov rcx,[rdx+0x68]; jmp target` accessors,
+  no slot/decode machinery).
+
+Restore design: map every checkpoint region at its original base, recreate the
+threads with their captured contexts (patch TEB self/PEB pointers), and resume —
+the main thread continues in the DLL it was in and returns into the captured
+game frames. Open problems (expected): OS handles and D3D/GDI objects are not
+transferable (device-lost reinit path will be needed), and thread TEB contents
+must be reconciled with new TEB addresses.
+
 ## First concrete step
 
 Diff the late snapshot against the early dumps to enumerate (a) newly decrypted code
