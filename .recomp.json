@@ -1,0 +1,14 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Final Fantasy XV",
+  "wikidata": "Q1779100",
+  "system": "PC (Windows)",
+  "type": "recomp",
+  "original": { "serial": "637650" },
+  "project": "FFXV Recomp",
+  "status": "in-progress",
+  "targets": ["Windows"],
+  "approach": "Own x86-64 to C lifter for the Windows Edition executable, with a clean-room runtime",
+  "maintainers": [{ "name": "finalpantasy", "link": "https://github.com/finalpantasy" }],
+  "notes": "Early, not playable yet: lifted code is entered at the entry point. Next: first retail playability milestone."
+}
