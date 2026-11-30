@@ -1,10 +1,15 @@
-/* debugger.c -- mini debugger for harness.exe (2026-11-22).
- * The harness dies with exit code 0 and no diagnostic; every ring-3 probe is
- * silent. This debugger catches EXIT_PROCESS (exit code + final thread
- * context + native stack walk) and thread create/exit events (which thread
- * exits, when). Definitive attribution for the silent exit.
+/* debugger.c -- mini debugger for harness/game exes (2026-11-22, 2026-11-30).
  *
- * Usage: debugger.exe harness.exe
+ * Catches deaths a harness cannot explain from the inside (fastfail bypasses
+ * VEH/atexit/UEF), names the caller of any clean ExitProcess path, and traces
+ * CreateFileW paths (what does the game read right before it quits?).
+ *
+ * Techniques: DEBUG_PROCESS event loop, int3 breakpoints planted on module
+ * load (base from LOAD_DLL), trap-flag single-step + re-arm for hot
+ * breakpoints, dbghelp module/symbol resolution, StackWalk64 with module
+ * names. No windows: CREATE_NO_WINDOW, BelowNormal child.
+ *
+ * Usage: debugger.exe target.exe
  */
 #include <windows.h>
 #include <dbghelp.h>
@@ -15,7 +20,6 @@
 static void log_stack(HANDLE hProcess, HANDLE hThread, const CONTEXT *ctx)
 {
     STACKFRAME64 frame;
-    DWORD machine = IMAGE_FILE_MACHINE_AMD64;
     int i;
     memset(&frame, 0, sizeof(frame));
     frame.AddrPC.Offset = ctx->Rip;
@@ -24,14 +28,139 @@ static void log_stack(HANDLE hProcess, HANDLE hThread, const CONTEXT *ctx)
     frame.AddrFrame.Mode = AddrModeFlat;
     frame.AddrStack.Offset = ctx->Rsp;
     frame.AddrStack.Mode = AddrModeFlat;
-    SymInitialize(hProcess, NULL, TRUE);
-    for (i = 0; i < 32; i++) {
-        if (!StackWalk64(machine, hProcess, hThread, &frame, (CONTEXT *)ctx,
-                NULL, SymFunctionTableAccess64, SymGetModuleBase64, NULL)) break;
+    for (i = 0; i < 24; i++) {
+        if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, hProcess, hThread, &frame,
+                (CONTEXT *)ctx, NULL, SymFunctionTableAccess64, SymGetModuleBase64, NULL)) break;
         if (!frame.AddrPC.Offset) break;
-        fprintf(stderr, "    [%d] 0x%llx\n", i, (unsigned long long)frame.AddrPC.Offset);
+        {
+            IMAGEHLP_MODULE64 mod;
+            memset(&mod, 0, sizeof(mod));
+            mod.SizeOfStruct = sizeof(mod);
+            if (SymGetModuleInfo64(hProcess, frame.AddrPC.Offset, &mod)) {
+                const char *slash = strrchr(mod.ImageName, '\\');
+                fprintf(stderr, "    [%d] %s + 0x%llx\n", i,
+                    slash ? slash + 1 : mod.ImageName,
+                    (unsigned long long)(frame.AddrPC.Offset - mod.BaseOfImage));
+            } else {
+                fprintf(stderr, "    [%d] 0x%llx\n", i, (unsigned long long)frame.AddrPC.Offset);
+            }
+        }
     }
     fflush(stderr);
+}
+
+typedef struct {
+    uint64_t addr;
+    unsigned char orig;
+    int armed;
+    int done;          /* one-shot breakpoints stop after the first hit */
+    int one_shot;
+    int step_pending;  /* re-arm after the trap-flag step */
+    const char *tag;
+} Breakpoint;
+
+static Breakpoint g_exit_bp;
+static Breakpoint g_createfile_bp;
+static Breakpoint g_watch[8];
+static int g_watch_count;
+static unsigned g_cf_hits;
+static DWORD g_pids[16];
+static int g_pid_count;
+static void pid_add(DWORD pid)
+{
+    int i;
+    for (i = 0; i < g_pid_count; i++) if (g_pids[i] == pid) return;
+    if (g_pid_count < 16) g_pids[g_pid_count++] = pid;
+}
+static int pid_remove(DWORD pid)
+{
+    int i, alive = 0;
+    for (i = 0; i < g_pid_count; i++) if (g_pids[i] == pid) g_pids[i] = 0;
+    for (i = 0; i < g_pid_count; i++) if (g_pids[i]) alive++;
+    return alive;
+}
+
+static void plant(HANDLE hProcess, Breakpoint *bp)
+{
+    unsigned char int3 = 0xCC;
+    SIZE_T rw = 0;
+    DWORD oldp;
+    if (!bp->addr || bp->armed) return;
+    ReadProcessMemory(hProcess, (LPCVOID)(uintptr_t)bp->addr, &bp->orig, 1, &rw);
+    VirtualProtectEx(hProcess, (LPVOID)(uintptr_t)bp->addr, 1, PAGE_EXECUTE_READWRITE, &oldp);
+    WriteProcessMemory(hProcess, (LPVOID)(uintptr_t)bp->addr, &int3, 1, &rw);
+    VirtualProtectEx(hProcess, (LPVOID)(uintptr_t)bp->addr, 1, oldp, &oldp);
+    bp->armed = 1;
+}
+
+static void disarm(HANDLE hProcess, Breakpoint *bp)
+{
+    SIZE_T rw = 0;
+    DWORD oldp;
+    if (!bp->armed) return;
+    VirtualProtectEx(hProcess, (LPVOID)(uintptr_t)bp->addr, 1, PAGE_EXECUTE_READWRITE, &oldp);
+    WriteProcessMemory(hProcess, (LPVOID)(uintptr_t)bp->addr, &bp->orig, 1, &rw);
+    VirtualProtectEx(hProcess, (LPVOID)(uintptr_t)bp->addr, 1, oldp, &oldp);
+    bp->armed = 0;
+}
+
+static void on_breakpoint_hit(HANDLE hProcess, HANDLE hThread, Breakpoint *bp, DEBUG_EVENT *ev)
+{
+    CONTEXT ctx;
+    ctx.ContextFlags = CONTEXT_FULL | CONTEXT_CONTROL;
+    GetThreadContext(hThread, &ctx);
+    fprintf(stderr, "debugger: %s hit rip 0x%llx rsp 0x%llx\n", bp->tag,
+        (unsigned long long)ctx.Rip, (unsigned long long)ctx.Rsp);
+    if (bp->tag[0] == 'W') {
+        /* gate watch: just record the result register */
+        fprintf(stderr, "    %s RAX 0x%llx RCX 0x%llx\n", bp->tag,
+            (unsigned long long)ctx.Rax, (unsigned long long)ctx.Rcx);
+    } else if (bp == &g_createfile_bp) {
+        /* CreateFileW(rcx = path) */
+        wchar_t path[520];
+        SIZE_T got = 0;
+        if (ReadProcessMemory(hProcess, (LPCVOID)(uintptr_t)ctx.Rcx, path, 1024, &got)) {
+            path[got / 2] = 0;
+            fprintf(stderr, "    CREATEFILE %ls\n", path);
+        }
+        if (++g_cf_hits == 1) fflush(stderr);
+    } else {
+        log_stack(hProcess, hThread, &ctx);
+        /* raw stack too: FPO truncates StackWalk quickly */
+        {
+            uint64_t words[16];
+            SIZE_T got = 0;
+            if (ReadProcessMemory(hProcess, (LPCVOID)(uintptr_t)ctx.Rsp, words, sizeof(words), &got)) {
+                unsigned wi;
+                for (wi = 0; wi < got / 8; wi++) {
+                    IMAGEHLP_MODULE64 mod;
+                    memset(&mod, 0, sizeof(mod));
+                    mod.SizeOfStruct = sizeof(mod);
+                    if (SymGetModuleInfo64(hProcess, words[wi], &mod)) {
+                        const char *slash = strrchr(mod.ImageName, '\\');
+                        fprintf(stderr, "    stack[%02u] %s + 0x%llx\n", wi,
+                            slash ? slash + 1 : mod.ImageName,
+                            (unsigned long long)(words[wi] - mod.BaseOfImage));
+                    } else {
+                        fprintf(stderr, "    stack[%02u] 0x%llx\n", wi, (unsigned long long)words[wi]);
+                    }
+                }
+            }
+        }
+    }
+    fflush(stderr);
+    disarm(hProcess, bp);
+    if (bp->one_shot) {
+        bp->done = 1;
+        ctx.Rip = bp->addr;
+        SetThreadContext(hThread, &ctx);
+    } else {
+        /* re-execute the entry instruction, then re-arm on the single step */
+        ctx.Rip = bp->addr;
+        ctx.EFlags |= 0x100;
+        bp->step_pending = 1;
+        SetThreadContext(hThread, &ctx);
+    }
 }
 
 int main(int argc, char **argv)
@@ -42,85 +171,194 @@ int main(int argc, char **argv)
     DWORD exit_code = 0;
     if (argc < 2) { fprintf(stderr, "usage: debugger.exe <target>\n"); return 2; }
     memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    g_exit_bp.one_shot = 1;
+    g_exit_bp.tag = "RtlExitUserProcess";
+    g_createfile_bp.tag = "CreateFileW";
     if (!CreateProcessA(NULL, argv[1], NULL, NULL, FALSE,
-            DEBUG_PROCESS | CREATE_NEW_CONSOLE,
+            DEBUG_PROCESS | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
             NULL, NULL, &si, &pi)) {
         fprintf(stderr, "CreateProcess failed %lu\n", GetLastError());
         return 1;
     }
     fprintf(stderr, "debugger: attached pid %lu\n", pi.dwProcessId);
+    SymInitialize(pi.hProcess, NULL, FALSE);
     while (WaitForDebugEvent(&ev, INFINITE)) {
         switch (ev.dwDebugEventCode) {
-        case EXCEPTION_DEBUG_EVENT:
-            fprintf(stderr, "debugger: EXCEPTION code 0x%lx addr 0x%p first %d\n",
-                (unsigned long)ev.u.Exception.ExceptionRecord.ExceptionCode,
-                ev.u.Exception.ExceptionRecord.ExceptionAddress,
-                ev.u.Exception.dwFirstChance);
-            if (ev.u.Exception.ExceptionRecord.ExceptionCode == 0xc0000409 &&
-                !ev.u.Exception.dwFirstChance) {
-                HANDLE ht = OpenThread(THREAD_ALL_ACCESS, FALSE, ev.dwThreadId);
-                if (ht) {
-                    CONTEXT ctx;
-                    ctx.ContextFlags = CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS;
-                    if (GetThreadContext(ht, &ctx)) {
-                        uint64_t stack_words[64];
-                        SIZE_T read = 0;
-                        unsigned si;
-                        fprintf(stderr, "  fastfail thread rip 0x%llx rsp 0x%llx rbp 0x%llx\n",
-                            (unsigned long long)ctx.Rip, (unsigned long long)ctx.Rsp,
-                            (unsigned long long)ctx.Rbp);
-                        if (ReadProcessMemory(pi.hProcess, (LPCVOID)(uintptr_t)ctx.Rsp,
-                                stack_words, sizeof(stack_words), &read)) {
-                            for (si = 0; si < read / 8; si++) {
-                                fprintf(stderr, "    rsp+%03x 0x%llx\n", si * 8,
-                                    (unsigned long long)stack_words[si]);
-                            }
-                        }
-                        log_stack(pi.hProcess, ht, &ctx);
+        case EXCEPTION_DEBUG_EVENT: {
+            DWORD code = ev.u.Exception.ExceptionRecord.ExceptionCode;
+            uint64_t addr = (uint64_t)(uintptr_t)ev.u.Exception.ExceptionRecord.ExceptionAddress;
+            HANDLE ht = OpenThread(THREAD_ALL_ACCESS, FALSE, ev.dwThreadId);
+            Breakpoint *hit = NULL;
+            if (code == 0x80000003) {
+                int wi;
+                if (g_exit_bp.armed && addr == g_exit_bp.addr) hit = &g_exit_bp;
+                else if (g_createfile_bp.armed && addr == g_createfile_bp.addr) hit = &g_createfile_bp;
+                else {
+                    for (wi = 0; wi < g_watch_count; wi++) {
+                        if (g_watch[wi].armed && addr == g_watch[wi].addr) { hit = &g_watch[wi]; break; }
                     }
-                    CloseHandle(ht);
                 }
             }
-            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
-            continue;
-        case CREATE_THREAD_DEBUG_EVENT:
-            fprintf(stderr, "debugger: CREATE_THREAD tid %lu start 0x%p\n",
-                ev.dwThreadId, ev.u.CreateThread.lpStartAddress);
-            break;
-        case EXIT_THREAD_DEBUG_EVENT:
-            fprintf(stderr, "debugger: EXIT_THREAD tid %lu code 0x%lx\n",
-                ev.dwThreadId, (unsigned long)ev.u.ExitThread.dwExitCode);
-            break;
-        case CREATE_PROCESS_DEBUG_EVENT:
-            fprintf(stderr, "debugger: CREATE_PROCESS entry 0x%p\n",
-                ev.u.CreateProcessInfo.lpStartAddress);
-            break;
-        case EXIT_PROCESS_DEBUG_EVENT: {
-            HANDLE ht = OpenThread(THREAD_ALL_ACCESS, FALSE, ev.dwThreadId);
-            fprintf(stderr, "debugger: EXIT_PROCESS code 0x%lx (last tid %lu)\n",
-                (unsigned long)ev.u.ExitProcess.dwExitCode, ev.dwThreadId);
-            if (ht) {
-                CONTEXT ctx;
-                ctx.ContextFlags = CONTEXT_FULL;
-                if (SuspendThread(ht) != (DWORD)-1) {
-                    if (GetThreadContext(ht, &ctx)) {
-                        fprintf(stderr, "  final thread rip 0x%llx rsp 0x%llx\n",
-                            (unsigned long long)ctx.Rip, (unsigned long long)ctx.Rsp);
-                        log_stack(pi.hProcess, ht, &ctx);
+            if (hit && ht) {
+                on_breakpoint_hit(pi.hProcess, ht, hit, &ev);
+                CloseHandle(ht);
+                ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+                continue;
+            }
+            if (code == 0x80000004 && ht) { /* STATUS_SINGLE_STEP: re-arm hot bps */
+                Breakpoint *bps[2] = { &g_exit_bp, &g_createfile_bp };
+                int i;
+                for (i = 0; i < 2; i++) {
+                    if (bps[i]->step_pending) {
+                        CONTEXT ctx;
+                        bps[i]->step_pending = 0;
+                        plant(pi.hProcess, bps[i]);
+                        ctx.ContextFlags = CONTEXT_CONTROL;
+                        GetThreadContext(ht, &ctx);
+                        ctx.EFlags &= ~0x100u;
+                        SetThreadContext(ht, &ctx);
                     }
-                    ResumeThread(ht);
                 }
                 CloseHandle(ht);
+                ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+                continue;
             }
-            exit_code = ev.u.ExitProcess.dwExitCode;
-            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
-            fprintf(stderr, "debugger: done\n");
-            return (int)exit_code;
+            fprintf(stderr, "debugger: EXCEPTION code 0x%lx\naddr 0x%p first %d\n",
+                (unsigned long)code, ev.u.Exception.ExceptionRecord.ExceptionAddress,
+                ev.u.Exception.dwFirstChance);
+            if (code == 0xc0000409 && !ev.u.Exception.dwFirstChance && ht) {
+                CONTEXT ctx;
+                ctx.ContextFlags = CONTEXT_FULL;
+                GetThreadContext(ht, &ctx);
+                log_stack(pi.hProcess, ht, &ctx);
+            }
+            if (ht) CloseHandle(ht);
+            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
+            continue;
         }
-        case LOAD_DLL_DEBUG_EVENT:
-        case UNLOAD_DLL_DEBUG_EVENT:
-        case OUTPUT_DEBUG_STRING_EVENT:
-        case RIP_EVENT:
+        case LOAD_DLL_DEBUG_EVENT: {
+            char image_name[MAX_PATH] = "";
+            if (ev.u.LoadDll.hFile)
+                GetFinalPathNameByHandleA(ev.u.LoadDll.hFile, image_name, MAX_PATH, 0);
+            _strlwr(image_name);
+            if (!g_exit_bp.addr && strstr(image_name, "ntdll.dll")) {
+                SymLoadModuleEx(pi.hProcess, NULL, image_name, NULL,
+                    (DWORD64)(uintptr_t)ev.u.LoadDll.lpBaseOfDll, 0, NULL, 0);
+                {
+                    SYMBOL_INFO si;
+                    memset(&si, 0, sizeof(si));
+                    si.SizeOfStruct = sizeof(si);
+                    if (SymFromName(pi.hProcess, "RtlExitUserProcess", &si)) g_exit_bp.addr = si.Address;
+                }
+                if (g_exit_bp.addr) {
+                    plant(pi.hProcess, &g_exit_bp);
+                    fprintf(stderr, "debugger: exit breakpoint armed at 0x%llx\n", (unsigned long long)g_exit_bp.addr);
+                }
+            }
+            /* Display-takeover containment (owner constraint: never grab the
+             * monitor). Neuter user32 display-mode changers in the DEBUGGEE:
+             * SetDisplayConfig / ChangeDisplaySettings(W/ExW) become
+             * `return 0` (SUCCESS), so the game's fullscreen switch is a
+             * no-op it believes succeeded. */
+            if (strstr(image_name, "user32.dll") && !GetEnvironmentVariableA("DBG_NO_NEUTER", NULL, 0)) {
+                static const char *display_apis[] = {
+                    "SetDisplayConfig", "ChangeDisplaySettingsW", "ChangeDisplaySettingsExW"
+                };
+                unsigned di;
+                SymLoadModuleEx(pi.hProcess, NULL, image_name, NULL,
+                    (DWORD64)(uintptr_t)ev.u.LoadDll.lpBaseOfDll, 0, NULL, 0);
+                for (di = 0; di < 3; di++) {
+                    SYMBOL_INFO si;
+                    memset(&si, 0, sizeof(si));
+                    si.SizeOfStruct = sizeof(si);
+                    if (SymFromName(pi.hProcess, display_apis[di], &si)) {
+                        static const unsigned char stub[] = { 0x33, 0xC0, 0xC3 }; /* xor eax,eax; ret */
+                        SIZE_T rw = 0;
+                        DWORD oldp;
+                        VirtualProtectEx(pi.hProcess, (LPVOID)(uintptr_t)si.Address, 3, PAGE_EXECUTE_READWRITE, &oldp);
+                        WriteProcessMemory(pi.hProcess, (LPVOID)(uintptr_t)si.Address, stub, 3, &rw);
+                        VirtualProtectEx(pi.hProcess, (LPVOID)(uintptr_t)si.Address, 3, oldp, &oldp);
+                        fprintf(stderr, "debugger: display API neutered %s at 0x%llx\n",
+                            display_apis[di], (unsigned long long)si.Address);
+                    }
+                }
+            }
+            if (!g_createfile_bp.addr && strstr(image_name, "kernelbase")) {                SymLoadModuleEx(pi.hProcess, NULL, image_name, NULL,
+                    (DWORD64)(uintptr_t)ev.u.LoadDll.lpBaseOfDll, 0, NULL, 0);
+                {
+                    SYMBOL_INFO si;
+                    memset(&si, 0, sizeof(si));
+                    si.SizeOfStruct = sizeof(si);
+                    if (SymFromName(pi.hProcess, "CreateFileW", &si)) g_createfile_bp.addr = si.Address;
+                }
+                if (g_createfile_bp.addr) {
+                    plant(pi.hProcess, &g_createfile_bp);
+                    fprintf(stderr, "debugger: createfile breakpoint armed at 0x%llx\n", (unsigned long long)g_createfile_bp.addr);
+                }
+            }
+            break;
+        }
+        case CREATE_PROCESS_DEBUG_EVENT:
+            pid_add(ev.dwProcessId);
+            /* gate watches: return values around the Steam init wrapper */
+            {
+                static const struct { uint64_t rva; const char *tag; } watches[] = {
+                    { 0x2c7f14d, "W1 after RestartAppIfNecessary" },
+                    { 0x2c7f163, "W2 after SteamAPI_Init" },
+                    { 0x2c7f1ab, "W3 after context vtable check" },
+                };
+                uint64_t base = (uint64_t)(uintptr_t)ev.u.CreateProcessInfo.lpBaseOfImage;
+                unsigned wi;
+                for (wi = 0; wi < 3 && g_watch_count < 8; wi++) {
+                    Breakpoint *bp = &g_watch[g_watch_count++];
+                    memset(bp, 0, sizeof(*bp));
+                    bp->addr = base + watches[wi].rva;
+                    bp->tag = watches[wi].tag;
+                    bp->one_shot = 1;
+                    plant(pi.hProcess, bp);
+                }
+                fprintf(stderr, "debugger: %d gate watches planted (base 0x%llx)\n", g_watch_count,
+                    (unsigned long long)base);
+            }
+            /* The demo imports IsDebuggerPresent and quits when debugged.
+             * Clear PEB.BeingDebugged + NtGlobalFlag before it runs. */
+            {
+                typedef LONG (WINAPI *NtQIP)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+                typedef struct { PVOID Reserved1; PVOID PebBaseAddress; PVOID Reserved2[2]; ULONG_PTR UniqueProcessId; PVOID Reserved3; } PBI;
+                NtQIP qip = (NtQIP)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+                PBI pbi;
+                if (qip && qip(pi.hProcess, 0 /*ProcessBasicInformation*/, &pbi, sizeof(pbi), NULL) == 0) {
+                    SIZE_T rw = 0;
+                    unsigned char being_debugged = 0;
+                    unsigned int global_flag = 0;
+                    WriteProcessMemory(pi.hProcess, (LPVOID)((uintptr_t)pbi.PebBaseAddress + 2), &being_debugged, 1, &rw);
+                    if (ReadProcessMemory(pi.hProcess, (LPCVOID)((uintptr_t)pbi.PebBaseAddress + 0xBC), &global_flag, 4, &rw)) {
+                        global_flag &= ~0x70u;
+                        WriteProcessMemory(pi.hProcess, (LPVOID)((uintptr_t)pbi.PebBaseAddress + 0xBC), &global_flag, 4, &rw);
+                    }
+                    fprintf(stderr, "debugger: anti-debug flags cleared (PEB %p)\n", pbi.PebBaseAddress);
+                } else {
+                    fprintf(stderr, "debugger: could not clear anti-debug flags\n");
+                }
+            }
+            break;
+        case CREATE_THREAD_DEBUG_EVENT:
+            break;
+        case EXIT_THREAD_DEBUG_EVENT:
+            break;
+        case EXIT_PROCESS_DEBUG_EVENT:
+            fprintf(stderr, "debugger: EXIT_PROCESS pid %lu code 0x%lx\n",
+                (unsigned long)ev.dwProcessId, (unsigned long)ev.u.ExitProcess.dwExitCode);
+            exit_code = ev.u.ExitProcess.dwExitCode;
+            /* Detach instead of returning: a returning debugger kills every
+             * debuggee, including a Steam-relaunched child instance. */
+            DebugActiveProcessStop(ev.dwProcessId);
+            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+            if (pid_remove(ev.dwProcessId) == 0) {
+                fprintf(stderr, "debugger: all debugged processes exited\n");
+                return (int)exit_code;
+            }
+            continue;
         default:
             break;
         }
