@@ -39,6 +39,23 @@ its decrypted state and boot the recomp from that. Protection never runs in our 
    network connections (per-process sample). The snapshot itself and all harvested
    bytes stay local (never published; repo holds docs and original tooling only).
 
+## Discovery: Denuvo decommits `.arch` after init
+
+The late-phase map shows the `.arch` region (rva 0x5491000+, ~176 MB) entirely
+NOACCESS in the running game: **the protection frees its own stub/VM region once
+startup is done.** Consequences:
+- Late snapshots supply the real `.text` fully decrypted (48.8 MB EXECUTE_READ in
+  this snapshot) and final runtime tables — but no `.arch` bytes at all.
+- `.arch` content must come from EARLY-phase captures (the Nov 19-20 dumps and
+  execute-fault harvests), when it is still mapped.
+- Snapshot-boot therefore has two natural variants: (a) resume from an
+  early-phase snapshot (image+state at init-time T, skipping OEP -> T), or
+  (b) boot past Denuvo entirely into a late-phase image — but (b) also needs the
+  initialized subsystem state (constructors, singletons, allocator, Steam
+  context), which is the genuinely hard part of userspace snapshot restore.
+  Variant (a) reuses the existing dumps and the licensed_overrides lineage and
+  is the practical next step.
+
 ## First concrete step
 
 Diff the late snapshot against the early dumps to enumerate (a) newly decrypted code
