@@ -1,0 +1,48 @@
+# Track B — snapshot boot from the licensed post-Denuvo process
+
+Primary line after Track D closed (demo environmentally broken). Idea: stop fighting
+Denuvo at runtime in the recomp. Let the **licensed** game finish Denuvo, then harvest
+its decrypted state and boot the recomp from that. Protection never runs in our world.
+
+## Assets in hand
+
+- `analysis/snapshot-late-20261130/image.bin` (88,674,304 bytes) + `map.txt` — a
+  late-phase read-only dump of the live retail process (`ffxv_s.exe`, image base
+  `0x7ff7e43a0000`, ASLR — NOT the preferred base; `dump_image.py` needed the real base).
+  Entropy ≈ 6.4 (ordinary code) vs 7.35 for the early protected `.arch` — the late
+  snapshot is substantially decrypted.
+- Early-phase section dumps (`analysis/runtime_*.bin`, Nov 19–20) for before/after diffing.
+- `tools/dynamic/dump_image.py` — external, read-only, no debugger attach (Denuvo's
+  anti-debug is not tripped). Usage note: it hardcodes the preferred base; override
+  `IMAGE_BASE` from the process's actual module base (psapi `EnumProcessModules`).
+- `tools/dynamic/capture_dll/` — the execute-fault page-capture technique (decrypted
+  pages captured exactly when they first run), for extending coverage beyond what the
+  game has executed so far.
+- `tools/framecap/` + `tools/mini-debugger/` — frame capture, injection, and the
+  debugger-free injector (scoped to a specific exe; do not inject into the owner's
+  running game).
+
+## Design
+
+1. **Map the snapshot to image sections** (map.txt): which RVAs are committed/decrypted
+   and which protected pages are still missing. Denuvo decrypts on demand, so a late
+   snapshot covers only executed paths — that is fine: it is exactly the code needed to
+   boot and play, and uncovered pages can be harvested incrementally as new areas load.
+2. **Snapshot-boot the harness**: map the harvested image instead of the on-disk PE for
+   covered regions; apply harvested runtime state (the `licensed_overrides.h` lineage)
+   for protection-dependent globals. Denuvo's own code is never dispatched — its slots
+   either hold their final decrypted values (already in the snapshot) or are inert.
+3. **Coverage on demand**: when the march reaches an unharvested RVA, pull that page
+   from the live licensed process (read-only) or from a merged execute-fault capture —
+   instead of skipping junk by template.
+4. **Validation**: same acceptance as before — the game window, input, and zero Denuvo
+   network connections (per-process sample). The snapshot itself and all harvested
+   bytes stay local (never published; repo holds docs and original tooling only).
+
+## First concrete step
+
+Diff the late snapshot against the early dumps to enumerate (a) newly decrypted code
+pages (now liftable directly from the snapshot, no licensed process needed), and
+(b) still-missing pages that need on-demand harvest. Then wire the harness's image
+loader to prefer snapshot bytes for covered RVAs and rerun the march from the OEP —
+expect most of the Denuvo-specific skips/heals to become unnecessary.
