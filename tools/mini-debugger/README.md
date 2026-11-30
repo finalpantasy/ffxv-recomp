@@ -1,41 +1,41 @@
-# mini-debugger
+# Contained mini-debugger
 
-An 80-line `CreateProcess(DEBUG_PROCESS)` loop that exists to attribute deaths a
-recomp/emulation harness cannot explain from the inside: processes that vanish with
-no AV, no atexit, no unhandled-exception callback. Those are usually `__fastfail`
-(`int 0x29`, `0xC0000409`), which bypasses VEH, atexit, and the UEF — shells may even
-report exit code 0.
+A small `CreateProcess(DEBUG_PROCESS)` debugger for attributing native harness and
+checkpoint-restore failures. It catches deaths that bypass in-process VEH, atexit,
+and unhandled-exception reporting, including `__fastfail` (`0xC0000409`).
 
 ## What it logs
 
-- every first/second-chance exception (code + address + chance)
-- on a second-chance `0xC0000409` (or any configured code): the faulting thread's
-  context, a raw stack-memory dump, and a `StackWalk64` backtrace — the stack names
-  the real killer (ours was `_free_base -> vfprintf -> mbrtowc __fastfail`)
-- thread create/exit with codes (watch orderly shutdown vs. cascading terminations)
-- `EXIT_PROCESS` with the real exit code and the last thread's context + backtrace
+- first- and second-chance exceptions, module identity, fault/access address;
+- registers and `StackWalk64` frames for second-chance access violations,
+  fastfail, and stack overflow;
+- selected breakpoints, process exit codes, and raw stack words;
+- debuggee windows as they are parked offscreen.
+
+## Display containment
+
+For every debuggee process, `SetDisplayConfig` and
+`ChangeDisplaySettingsW/ExW` are replaced with a successful no-op. A 50 ms
+containment pass parks every debuggee window at `(-3000,-3000)` without activating
+it. `CREATE_NO_WINDOW` and BelowNormal priority are used at launch. Do not set
+`DBG_NO_NEUTER` when working on a graphical target.
 
 ## Build
 
 ```
-build-debugger.bat        (MSVC; edit the vcvars path inside for your layout)
+build-debugger.bat
 ```
+
+The batch file uses the Visual Studio 2022 BuildTools `vcvars64.bat`; adjust that
+path for your installation. Required libraries are `dbghelp`, `psapi`, and `user32`.
 
 ## Run
 
+Pass the complete target command line as one debugger argument:
+
 ```
-debugger.exe path\to\harness.exe
+debugger.exe "path\to\harness.exe <arguments>"
 ```
 
-Keep the target's stderr redirect outside the debugger; this tool only needs its own
-stderr for the event log. Give the debuggee a bounded wall-clock cap elsewhere —
-`WaitForDebugEvent` here is infinite so a wedged target will wedge the debugger too.
-
-## Adapting
-
-- Change the hardcoded `0xc0000409` in the `EXCEPTION_DEBUG_EVENT` branch to catch
-  other silent-kill codes (`0x80000003` breakpoint storms, `0xc000001d` illegal
-  instruction).
-- Add `SetHardwareBreakpoint`-style watchpoints here (debug registers via
-  `SetThreadContext` on all threads) to catch a specific memory write — the right tool
-  for "who corrupted this global" when the corruption kills fast.
+Give the target a bounded wall-clock cap. The debugger polls for display
+containment but does not itself impose a run limit.

@@ -81,6 +81,36 @@ static int pid_remove(DWORD pid)
     return alive;
 }
 
+static BOOL CALLBACK park_debuggee_window(HWND window, LPARAM unused)
+{
+    static HWND observed[64];
+    static int observed_count;
+    DWORD pid = 0;
+    int i, j, known = 0;
+    (void)unused;
+    GetWindowThreadProcessId(window, &pid);
+    for (i = 0; i < g_pid_count; i++) {
+        if (g_pids[i] == pid) {
+            SetWindowPos(window, NULL, -3000, -3000, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            for (j = 0; j < observed_count; j++) if (observed[j] == window) known = 1;
+            if (!known) {
+                if (observed_count < 64) observed[observed_count++] = window;
+                fprintf(stderr, "debugger: parked window 0x%p pid %lu offscreen\n",
+                    (void *)window, (unsigned long)pid);
+                fflush(stderr);
+            }
+            break;
+        }
+    }
+    return TRUE;
+}
+
+static void contain_debuggee_windows(void)
+{
+    EnumWindows(park_debuggee_window, 0);
+}
+
 static void plant(HANDLE hProcess, Breakpoint *bp)
 {
     unsigned char int3 = 0xCC;
@@ -172,10 +202,14 @@ int main(int argc, char **argv)
     DWORD exit_code = 0;
     if (argc < 2) { fprintf(stderr, "usage: debugger.exe <target>\n"); return 2; }
     memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     g_exit_bp.one_shot = 1;
     g_exit_bp.tag = "RtlExitUserProcess";
     g_createfile_bp.tag = "CreateFileW";
-    if (!CreateProcessA(NULL, argv[1], NULL, NULL, FALSE,
+    if (!CreateProcessA(NULL, argv[1], NULL, NULL, TRUE,
             DEBUG_PROCESS | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
             NULL, NULL, &si, &pi)) {
         fprintf(stderr, "CreateProcess failed %lu\n", GetLastError());
@@ -183,7 +217,14 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "debugger: attached pid %lu\n", pi.dwProcessId);
     SymInitialize(pi.hProcess, NULL, FALSE);
-    while (WaitForDebugEvent(&ev, INFINITE)) {
+    for (;;) {
+        if (!WaitForDebugEvent(&ev, 50)) {
+            if (GetLastError() == ERROR_SEM_TIMEOUT) {
+                contain_debuggee_windows();
+                continue;
+            }
+            break;
+        }
         switch (ev.dwDebugEventCode) {
         case EXCEPTION_DEBUG_EVENT: {
             DWORD code = ev.u.Exception.ExceptionRecord.ExceptionCode;
@@ -238,10 +279,23 @@ int main(int argc, char **argv)
                         (unsigned long long)((uint64_t)(uintptr_t)ev.u.Exception.ExceptionRecord.ExceptionAddress - mod.BaseOfImage));
                 }
             }
-            if ((code == 0xc0000409 || code == 0xc00000fd) && !ev.u.Exception.dwFirstChance && ht) {
+            if ((code == 0xc0000005 || code == 0xc0000409 || code == 0xc00000fd) && !ev.u.Exception.dwFirstChance && ht) {
                 CONTEXT ctx;
                 ctx.ContextFlags = CONTEXT_FULL;
                 GetThreadContext(ht, &ctx);
+                fprintf(stderr,
+                    "    regs rip 0x%llx rsp 0x%llx rbp 0x%llx rax 0x%llx rbx 0x%llx rcx 0x%llx rdx 0x%llx rsi 0x%llx rdi 0x%llx\n",
+                    (unsigned long long)ctx.Rip, (unsigned long long)ctx.Rsp,
+                    (unsigned long long)ctx.Rbp, (unsigned long long)ctx.Rax,
+                    (unsigned long long)ctx.Rbx, (unsigned long long)ctx.Rcx,
+                    (unsigned long long)ctx.Rdx, (unsigned long long)ctx.Rsi,
+                    (unsigned long long)ctx.Rdi);
+                if (code == 0xc0000005 && ev.u.Exception.ExceptionRecord.NumberParameters >= 2) {
+                    fprintf(stderr, "    access %s address 0x%llx\n",
+                        ev.u.Exception.ExceptionRecord.ExceptionInformation[0] == 8 ? "execute" :
+                        ev.u.Exception.ExceptionRecord.ExceptionInformation[0] ? "write" : "read",
+                        (unsigned long long)ev.u.Exception.ExceptionRecord.ExceptionInformation[1]);
+                }
                 log_stack(pi.hProcess, ht, &ctx);
             }
             if (ht) CloseHandle(ht);
@@ -272,7 +326,7 @@ int main(int argc, char **argv)
              * SetDisplayConfig / ChangeDisplaySettings(W/ExW) become
              * `return 0` (SUCCESS), so the game's fullscreen switch is a
              * no-op it believes succeeded. */
-            if (ev.dwProcessId == g_game_pid && strstr(image_name, "user32.dll") && !GetEnvironmentVariableA("DBG_NO_NEUTER", NULL, 0)) {
+            if (strstr(image_name, "user32.dll") && !GetEnvironmentVariableA("DBG_NO_NEUTER", NULL, 0)) {
                 static const char *display_apis[] = {
                     "SetDisplayConfig", "ChangeDisplaySettingsW", "ChangeDisplaySettingsExW"
                 };
@@ -322,8 +376,13 @@ int main(int argc, char **argv)
             /* Inject the frame-capture DLL before the game creates its
              * swapchain (kernel32 is already mapped at the initial break). */
             {
-                const char *dll = "F:\\AI\\Recomps\\final-fantasy-xv\\generated\\runtime-oep\\framecap.dll";
-                DWORD attr = GetFileAttributesA(dll);
+                char dll[MAX_PATH];
+                char *slash;
+                DWORD attr;
+                GetModuleFileNameA(NULL, dll, MAX_PATH);
+                slash = strrchr(dll, '\\');
+                if (slash) _snprintf(slash + 1, MAX_PATH - (size_t)(slash + 1 - dll), "framecap.dll");
+                attr = GetFileAttributesA(dll);
                 if (attr != INVALID_FILE_ATTRIBUTES && is_game) {
                     SIZE_T len = strlen(dll) + 1;
                     LPVOID mem = VirtualAllocEx(hp, NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -407,6 +466,7 @@ int main(int argc, char **argv)
         default:
             break;
         }
+        contain_debuggee_windows();
         ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
     }
     return (int)exit_code;

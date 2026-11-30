@@ -147,10 +147,40 @@ game frames. Open problems (expected): OS handles and D3D/GDI objects are not
 transferable (device-lost reinit path will be needed), and thread TEB contents
 must be reconciled with new TEB addresses.
 
-## First concrete step
+## Checkpoint restore prototype (2026-11-30)
 
-Diff the late snapshot against the early dumps to enumerate (a) newly decrypted code
-pages (now liftable directly from the snapshot, no licensed process needed), and
-(b) still-missing pages that need on-demand harvest. Then wire the harness's image
-loader to prefer snapshot bytes for covered RVAs and rerun the march from the OEP —
-expect most of the Denuvo-specific skips/heals to become unnecessary.
+The local `generated/runtime-oep/restore.c` prototype now:
+- sorts checkpoint regions and reserves each overlapping 64 KB-alignment group once,
+  then commits and protects the individual captured regions;
+- uses 64-bit `SetFilePointerEx` offsets (the checkpoint is larger than 4 GB);
+- restores only whitelisted game-frame threads and refuses threads without a captured
+  TEB;
+- runs under the mini-debugger with display-mode APIs neutered and every debuggee
+  window parked offscreen.
+
+The first corrected contained run mapped **10,215 of 10,242 regions**. The 27 failures
+were expected collisions with the restore host's own loaded system images and shared
+user-data pages, not game-image failures. Two restored game-frame threads executed;
+one with no captured TEB then faulted in a TLS accessor (`gs:[0x58]` at live RVA
+`0x2bf3810`, fault `0x2bf3853`). Those incomplete thread records are now skipped.
+This is progress in native checkpoint execution, not a playable result.
+
+The earlier prototype's 32-bit file seeks read incorrect bytes for every region above
+4 GB, and its per-region reservation loop discarded 1,590 regions. Both defects are
+fixed. The next boundary is OS/kernel-object reconciliation (handles, TLS, process
+heap, D3D/GDI objects); no claim of successful gameplay or Denuvo-free retail
+verification is being made.
+
+### Verified thread execution and current wait boundary
+
+A subsequent contained run resumed **12 threads with complete captured TEBs** and
+survived the full 60-second window. The earlier end-of-window access violation was
+host CRT cleanup over restored process state; the prototype now terminates its own
+host directly after observation instead of running foreign shutdown state.
+
+A five-second live sample found all 12 threads still at their captured system wait
+sites: four `NtWaitForSingleObject`, seven `NtWaitForAlertByThreadId`, and one
+`NtDelayExecution`. No debuggee window was created. The next work is therefore
+kernel-handle/loader-state reconciliation and more complete thread capture, not
+repairing another game instruction fault. No gameplay, rendering, or Denuvo-network
+verification has been achieved yet.
