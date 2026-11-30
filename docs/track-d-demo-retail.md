@@ -113,6 +113,17 @@ Next probes: (1) demo log files under the save dir for an availability message;
 and patch the failing entitlement check; (3) if the demo is simply dead, Track B
 (snapshot boot from the licensed retail process) becomes the primary line.
 
+## Final status: Track D closed, Track B primary
+
+The hardcoded-AppID patch (671210 -> 637650 in the init immediate) also changed
+nothing. Track D is closed: the demo is environmentally broken (delisting or a
+driver/runtime change on this machine), not patchable with the information we
+have. Everything learned is in this document and `tools/framecap/`,
+`tools/mini-debugger/` — all reusable for Track B and for the eventual mod loader.
+
+Track B (snapshot boot from the licensed retail process) is now the primary
+line. The licensed retail process is available as a harvest source.
+
 ## Next steps
 
 1. Windows.Graphics.Capture capture of the offscreen window (title screen frame).
