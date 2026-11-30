@@ -74,6 +74,33 @@ Reconstructed the late `.link` table from the snapshot (65 committed regions,
   authoritative slot->RVA table. This replaces the guesswork that produced the
   wrong-base composite family.
 
+## BREAKTHROUGH: the licensed game runs REWRITTEN code (2026-11-30)
+
+Comparing file bytes vs live process bytes at the thunk sites:
+- File `0x2e23028`: `lea rcx,[rip+x]; jmp [slot 0x30665a8]` (the obfuscated
+  slot-thunk our lifter has been modeling).
+- Live `0x2e23028`: `c4 09 8b fe; mov rcx,[rdx+0x68]; jmp rel32; mov rcx,[rdx+0x68]`
+  — entirely different, ordinary code.
+- Same story at `0x2e538b4`: file = `jmp [slot]` table; live = `jmp rel32; lea
+  rcx,[rdx+0x50]`.
+
+**Denuvo rewrites `.text` at runtime.** Everything our runtime has been fighting
+(slot thunks, decode wrappers, mutation-junk skips, wrong-base composite slots)
+is an artifact of lifting the ON-DISK obfuscated code. The licensed process
+executes patched, ordinary code — and the late snapshot is the only source of it.
+The `.link` slots holding non-pointer values (`0x500000000`, `0x5003e6c9d0`) are
+likewise inert obfuscation leftovers, not live dispatch state.
+
+New plan (supersedes use-time decode harvest):
+1. **Lift from the late-phase licensed memory image**, not the on-disk PE.
+   Reconstruct a full image: snapshot regions at their RVAs, on-disk bytes only
+   for regions the snapshot does not cover, `.arch` from early-phase captures.
+2. Rerun the closure against that image. The Denuvo-specific runtime machinery
+   (slot decode, junk skips, wrong-base heals) should mostly become unnecessary
+   because the lifted code no longer contains those paths.
+3. Keep the early-phase snapshot only for `.arch`-dependent startup paths; the
+   goal is to eliminate them from the lift wherever the live code replaced them.
+
 ## First concrete step
 
 Diff the late snapshot against the early dumps to enumerate (a) newly decrypted code
