@@ -111,6 +111,23 @@ New plan (supersedes use-time decode harvest):
 3. Keep the early-phase snapshot only for `.arch`-dependent startup paths; the
    goal is to eliminate them from the lift wherever the live code replaced them.
 
+## Refined model: startup pages are REUSED after init
+
+- Early-phase dump at the OEP (`0x2e22b58`) is byte-identical to the file:
+  the startup code our recomp has been marching through is the REAL startup
+  path (Denuvo's import-resolution layer). That work was not on decoys.
+- Late-phase, those same pages hold ordinary game code (accessor thunks) —
+  Denuvo/loader reuses startup pages once startup completes.
+- Therefore: startup lifting stays valid, and **snapshot-boot means skipping
+  startup entirely** and restoring the late-phase state. The late image alone
+  is not enough — a running game needs its initialized heap/subsystem state.
+
+Next concrete step: a **full process checkpoint** of the licensed game (all
+committed regions, not just the image, plus thread contexts), then a restore
+prototype that maps the regions and resumes at the captured contexts. This is
+the standard userspace-checkpoint approach (sogen lineage) and bypasses every
+startup-protection problem instead of solving them one at a time.
+
 ## First concrete step
 
 Diff the late snapshot against the early dumps to enumerate (a) newly decrypted code
