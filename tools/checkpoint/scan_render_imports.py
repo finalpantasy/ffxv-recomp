@@ -116,7 +116,8 @@ def main():
         module = modules.get(module_name)
         for export_name, rva in exports.items():
             target = {"module": module_name, "export": export_name,
-                      "export_rva": rva, "address": None, "slots": [], "references": []}
+                      "export_rva": rva, "address": None, "slots": [], "references": [],
+                      "callers": []}
             if module:
                 target["address"] = module["base"] + rva
             targets.append(target)
@@ -151,6 +152,30 @@ def main():
                         "slot": slot,
                     })
 
+    thunks = {}
+    for target in targets:
+        for reference in target["references"]:
+            if reference["kind"] == "jump":
+                thunks[reference["address"]] = (target, reference)
+    for region, data in region_data:
+        if (region["protect"] & 0xFF) not in EXECUTE_PROTECTIONS:
+            continue
+        for opcode, kind in ((b"\xe8", "call"), (b"\xe9", "jump")):
+            for offset in occurrences(data, opcode):
+                if offset + 5 > len(data):
+                    continue
+                displacement = struct.unpack_from("<i", data, offset + 1)[0]
+                destination = region["base"] + offset + 5 + displacement
+                found = thunks.get(destination)
+                if found:
+                    target, thunk = found
+                    target["callers"].append({
+                        "address": region["base"] + offset,
+                        "rva": region["base"] + offset - args.image_base,
+                        "kind": kind,
+                        "thunk_rva": thunk["rva"],
+                    })
+
     result = {"checkpoint": os.path.abspath(args.checkpoint), "game": game,
               "modules": modules, "targets": targets}
     with open(args.out, "x") as output:
@@ -159,7 +184,8 @@ def main():
         print(target["module"], target["export"],
               "address", hex(target["address"]) if target["address"] else None,
               "slots", [hex(x) for x in target["slots"]],
-              "references", [(hex(x["rva"]), x["kind"]) for x in target["references"]])
+              "references", [(hex(x["rva"]), x["kind"]) for x in target["references"]],
+              "callers", [(hex(x["rva"]), x["kind"]) for x in target["callers"]])
     print("wrote", args.out)
 
 

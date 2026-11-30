@@ -8,16 +8,24 @@
  * Usage: restore.exe <checkpoint-dir>
  */
 #include <windows.h>
+#include <d3d11.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 
 typedef struct { uint64_t base, size; uint32_t protect, type; uint64_t file_offset; uint32_t bytes, pad; } Region;
+typedef struct {
+    uint32_t attributes, dll_name, module_handle, iat, int_table, bound_iat, unload_iat, timestamp;
+} DelayDescriptor;
 
 static uint64_t g_game_code_start, g_game_code_end;
+static ID3D11Device *g_fresh_device;
+static ID3D11DeviceContext *g_fresh_context;
 
 typedef struct {
     CONTEXT ctx;
     unsigned char teb[0x1000];
+    int gui_thread;
 } ThreadStart;
 
 static DWORD WINAPI restored_thread_entry(LPVOID parameter)
@@ -30,14 +38,30 @@ static DWORD WINAPI restored_thread_entry(LPVOID parameter)
     if (!restore_context) return 1;
     memcpy(teb, start->teb, 0x1000);
     *(void **)(teb + 0x30) = teb;
+    if (start->gui_thread) {
+        *(uint64_t *)(teb + 0x70) = 0;
+        *(uint64_t *)(teb + 0x78) = 0;
+    }
     restore_context(&start->ctx, NULL);
     return 1;
 }
 
 
+static BOOL WINAPI restored_get_message_a(LPMSG msg, HWND window, UINT first, UINT last)
+{
+    if (PeekMessageA(msg, window, first, last, PM_REMOVE | PM_NOYIELD))
+        return msg->message == WM_QUIT ? 0 : 1;
+    if (msg) ZeroMemory(msg, sizeof(*msg));
+    Sleep(1);
+    return 1;
+}
+
 static DWORD prot_from_ckpt(uint32_t p)
 {
-    /* checkpoint stores PAGE_* in Protect; NOACCESS/GUARD filtered already */
+    if ((p & 0xFF) == PAGE_WRITECOPY)
+        return (p & ~0xFF) | PAGE_READWRITE;
+    if ((p & 0xFF) == PAGE_EXECUTE_WRITECOPY)
+        return (p & ~0xFF) | PAGE_EXECUTE_READWRITE;
     return p ? p : PAGE_READWRITE;
 }
 
@@ -49,6 +73,83 @@ static int read64_checked(uint64_t address, uint64_t *value)
         (mbi.Protect & PAGE_GUARD)) return 0;
     *value = *(uint64_t *)(uintptr_t)address;
     return 1;
+}
+
+static int replace_render_device(const char *checkpoint_dir)
+{
+    char path[MAX_PATH];
+    char buffer[256];
+    HANDLE file;
+    DWORD got = 0;
+    unsigned long long singleton_rva, device_offset, context_offset;
+    uint64_t singleton, old_device, old_context;
+    D3D_FEATURE_LEVEL feature_level;
+    HRESULT hr;
+    _snprintf(path, sizeof(path), "%s\\render_state.txt", checkpoint_dir);
+    file = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    ReadFile(file, buffer, sizeof(buffer) - 1, &got, NULL);
+    buffer[got] = 0;
+    CloseHandle(file);
+    if (sscanf(buffer, "%llx %llx %llx", &singleton_rva, &device_offset, &context_offset) != 3) return 0;
+    if (!read64_checked(g_game_code_start + singleton_rva, &singleton) ||
+        !read64_checked(singleton + device_offset, &old_device) ||
+        !read64_checked(singleton + context_offset, &old_context)) {
+        fprintf(stderr, "  render state addresses are not readable\n");
+        return 0;
+    }
+    hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION,
+        &g_fresh_device, &feature_level, &g_fresh_context);
+    if (FAILED(hr)) {
+        fprintf(stderr, "  fresh D3D11 device failed 0x%lx\n", (unsigned long)hr);
+        return 0;
+    }
+    *(uint64_t *)(uintptr_t)(singleton + device_offset) = (uint64_t)(uintptr_t)g_fresh_device;
+    *(uint64_t *)(uintptr_t)(singleton + context_offset) = (uint64_t)(uintptr_t)g_fresh_context;
+    fprintf(stderr,
+        "  fresh D3D11 device 0x%p context 0x%p feature 0x%x; replaced device 0x%llx context 0x%llx\n",
+        (void *)g_fresh_device, (void *)g_fresh_context, (unsigned)feature_level,
+        (unsigned long long)old_device, (unsigned long long)old_context);
+    return 1;
+}
+
+static int resume_gui_message_wait(CONTEXT *ctx)
+{
+    uint64_t slot, end, game_return;
+    MEMORY_BASIC_INFORMATION mbi;
+    FARPROC get_message = GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetMessageA");
+    if (!get_message || !VirtualQuery((LPCVOID)(uintptr_t)ctx->Rsp, &mbi, sizeof(mbi))) return 0;
+    end = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    for (slot = ctx->Rsp + 0x28; slot + 8 <= end && slot < ctx->Rsp + 0x400; slot += 8) {
+        uint64_t saved[5], original;
+        int32_t displacement;
+        uint64_t iat;
+        DWORD old_protect;
+        int i;
+        if (!read64_checked(slot, &game_return) || game_return < g_game_code_start ||
+            game_return >= g_game_code_end) continue;
+        memcpy(&displacement, (const void *)(uintptr_t)(game_return - 4), 4);
+        iat = game_return + displacement;
+        if (!read64_checked(iat, &original) || original != (uint64_t)(uintptr_t)get_message) continue;
+        for (i = 0; i < 5; i++) if (!read64_checked(slot - (i + 1) * 8, &saved[i])) return 0;
+        if (!VirtualProtect((LPVOID)(uintptr_t)iat, 8, PAGE_READWRITE, &old_protect)) return 0;
+        *(uint64_t *)(uintptr_t)iat = (uint64_t)(uintptr_t)restored_get_message_a;
+        VirtualProtect((LPVOID)(uintptr_t)iat, 8, old_protect, &old_protect);
+        ctx->Rbx = saved[0];
+        ctx->Rbp = saved[1];
+        ctx->Rsi = saved[2];
+        ctx->Rdi = saved[3];
+        ctx->R14 = saved[4];
+        ctx->Rip = game_return;
+        ctx->Rsp = slot + 8;
+        ctx->Rax = 1;
+        ZeroMemory((void *)(uintptr_t)(ctx->Rsp + 0x20), sizeof(MSG));
+        fprintf(stderr, "  resumed GUI message loop at game rip 0x%llx rsp 0x%llx\n",
+            (unsigned long long)ctx->Rip, (unsigned long long)ctx->Rsp);
+        return 1;
+    }
+    return 0;
 }
 
 static int repair_multi_handle_group(HANDLE source, CONTEXT *ctx)
@@ -152,6 +253,158 @@ static int address_in_module(uint64_t address, const wchar_t *name)
         address < (uint64_t)(uintptr_t)module + nt->OptionalHeader.SizeOfImage;
 }
 
+static void preload_checkpoint_dlls(const char *checkpoint_dir)
+{
+    char path[MAX_PATH];
+    HANDLE file;
+    char buffer[4096];
+    DWORD got = 0;
+    _snprintf(path, sizeof(path), "%s\\preload_dlls.txt", checkpoint_dir);
+    file = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return;
+    ReadFile(file, buffer, sizeof(buffer) - 1, &got, NULL);
+    buffer[got] = 0;
+    CloseHandle(file);
+    char *line = strtok(buffer, "\r\n");
+    while (line) {
+        wchar_t wide[MAX_PATH];
+        if (MultiByteToWideChar(CP_UTF8, 0, line, -1, wide, MAX_PATH)) {
+            HMODULE module = LoadLibraryW(wide);
+            fprintf(stderr, "  preload %s: %s err %lu\n", line, module ? "ok" : "failed", GetLastError());
+        }
+        line = strtok(NULL, "\r\n");
+    }
+}
+
+static uint64_t delay_pointer(uint64_t base, uint32_t attributes, uint64_t value)
+{
+    return (attributes & 1) ? base + value : value;
+}
+
+static int write_pointer(uint64_t address, uint64_t value)
+{
+    DWORD old_protect;
+    if (!VirtualProtect((LPVOID)(uintptr_t)address, 8, PAGE_READWRITE, &old_protect)) return 0;
+    *(uint64_t *)(uintptr_t)address = value;
+    VirtualProtect((LPVOID)(uintptr_t)address, 8, old_protect, &old_protect);
+    return 1;
+}
+
+static uint64_t find_captured_export(uint64_t base, const char *name, uint16_t ordinal)
+{
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)(uintptr_t)base;
+    IMAGE_NT_HEADERS64 *nt;
+    IMAGE_EXPORT_DIRECTORY *exports;
+    DWORD *functions, *names;
+    WORD *ordinals;
+    DWORD i;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    nt = (IMAGE_NT_HEADERS64 *)(uintptr_t)(base + dos->e_lfanew);
+    exports = (IMAGE_EXPORT_DIRECTORY *)(uintptr_t)(base +
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+    functions = (DWORD *)(uintptr_t)(base + exports->AddressOfFunctions);
+    if (!name) {
+        DWORD index = (DWORD)ordinal - exports->Base;
+        return index < exports->NumberOfFunctions ? base + functions[index] : 0;
+    }
+    names = (DWORD *)(uintptr_t)(base + exports->AddressOfNames);
+    ordinals = (WORD *)(uintptr_t)(base + exports->AddressOfNameOrdinals);
+    for (i = 0; i < exports->NumberOfNames; i++) {
+        const char *candidate = (const char *)(uintptr_t)(base + names[i]);
+        if (strcmp(candidate, name) == 0) return base + functions[ordinals[i]];
+    }
+    return 0;
+}
+
+static int resolve_delay_imports_at(uint64_t base, const char *captured_dll, uint64_t captured_base)
+{
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)(uintptr_t)base;
+    IMAGE_NT_HEADERS64 *nt;
+    DWORD directory_rva;
+    DelayDescriptor *descriptors;
+    int d, total = 0, failed = 0;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    nt = (IMAGE_NT_HEADERS64 *)(uintptr_t)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    directory_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress;
+    if (!directory_rva) return 0;
+    descriptors = (DelayDescriptor *)(uintptr_t)(base + directory_rva);
+    for (d = 0; d < 128 && (descriptors[d].dll_name || descriptors[d].iat); d++) {
+        DelayDescriptor *descriptor = &descriptors[d];
+        const char *dll = (const char *)(uintptr_t)delay_pointer(base, descriptor->attributes, descriptor->dll_name);
+        int use_captured = captured_base && _stricmp(dll, captured_dll) == 0;
+        HMODULE module = use_captured ? (HMODULE)(uintptr_t)captured_base : LoadLibraryA(dll);
+        uint64_t iat = delay_pointer(base, descriptor->attributes, descriptor->iat);
+        uint64_t names = delay_pointer(base, descriptor->attributes, descriptor->int_table);
+        int i;
+        if (!module) {
+            fprintf(stderr, "  delay import %s load failed %lu\n", dll, GetLastError());
+            failed++;
+            continue;
+        }
+        if (descriptor->module_handle) {
+            write_pointer(delay_pointer(base, descriptor->attributes, descriptor->module_handle),
+                (uint64_t)(uintptr_t)module);
+        }
+        for (i = 0; i < 10000; i++) {
+            uint64_t thunk = *(uint64_t *)(uintptr_t)(names + i * 8);
+            FARPROC proc = NULL;
+            const char *name = NULL;
+            if (!thunk) break;
+            if (thunk & IMAGE_ORDINAL_FLAG64) {
+                uint16_t ordinal = (uint16_t)(thunk & 0xFFFF);
+                proc = use_captured ? (FARPROC)(uintptr_t)find_captured_export(captured_base, NULL, ordinal)
+                    : GetProcAddress(module, (LPCSTR)(uintptr_t)ordinal);
+            } else {
+                IMAGE_IMPORT_BY_NAME *import_name = (IMAGE_IMPORT_BY_NAME *)(uintptr_t)
+                    delay_pointer(base, descriptor->attributes, thunk);
+                name = (const char *)import_name->Name;
+                proc = use_captured ? (FARPROC)(uintptr_t)find_captured_export(captured_base, name, 0)
+                    : GetProcAddress(module, name);
+            }
+            if (!proc || !write_pointer(iat + i * 8, (uint64_t)(uintptr_t)proc)) {
+                if (failed++ < 20) fprintf(stderr, "  delay import resolve failed %s!%s\n", dll, name ? name : "ordinal");
+                continue;
+            }
+            total++;
+        }
+    }
+    fprintf(stderr, "  delay imports resolved %d failed %d at 0x%llx\n", total, failed,
+        (unsigned long long)base);
+    return failed == 0;
+}
+
+static void resolve_configured_delay_imports(const char *checkpoint_dir)
+{
+    char path[MAX_PATH];
+    char buffer[4096];
+    HANDLE file;
+    DWORD got = 0;
+    _snprintf(path, sizeof(path), "%s\\delay_import_bases.txt", checkpoint_dir);
+    file = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return;
+    ReadFile(file, buffer, sizeof(buffer) - 1, &got, NULL);
+    buffer[got] = 0;
+    CloseHandle(file);
+    char *line = strtok(buffer, "\r\n");
+    while (line) {
+        char *mapping = line;
+        while (*mapping && *mapping != ' ' && *mapping != '\t') mapping++;
+        if (*mapping) {
+            char *equals;
+            *mapping++ = 0;
+            equals = strchr(mapping, '=');
+            if (equals) {
+                *equals++ = 0;
+                resolve_delay_imports_at(strtoull(line, NULL, 0), mapping, strtoull(equals, NULL, 0));
+            }
+        } else {
+            resolve_delay_imports_at(strtoull(line, NULL, 0), NULL, 0);
+        }
+        line = strtok(NULL, "\r\n");
+    }
+}
+
 static int compare_regions(const void *a, const void *b)
 {
     const Region *ra = (const Region *)a;
@@ -240,7 +493,7 @@ int main(int argc, char **argv)
     if (mem == INVALID_HANDLE_VALUE) { fprintf(stderr, "no memory.bin\n"); return 1; }
     fprintf(stderr, "restore: %u regions\n", count);
     uint32_t i;
-    unsigned mapped = 0, failed = 0;
+    unsigned mapped = 0, failed = 0, protect_failed = 0;
     qsort(regions, count, sizeof(Region), compare_regions);
     {
         uint64_t largest = 0;
@@ -310,7 +563,10 @@ int main(int argc, char **argv)
                     failed++;
                     continue;
                 }
-                VirtualProtect(dst, r->size, prot_from_ckpt(r->protect), &oldp);
+                if (!VirtualProtect(dst, r->size, prot_from_ckpt(r->protect), &oldp) && protect_failed++ < 20) {
+                    fprintf(stderr, "  protect FAIL base 0x%llx size 0x%llx protect 0x%x err %lu\n",
+                        (unsigned long long)r->base, (unsigned long long)r->size, r->protect, GetLastError());
+                }
                 mapped++;
             }
         }
@@ -360,6 +616,9 @@ int main(int argc, char **argv)
         }
     }
     /* thread restore */
+    LoadLibraryW(L"user32.dll");
+    preload_checkpoint_dlls(argv[1]);
+    resolve_configured_delay_imports(argv[1]);
     _snprintf(path, sizeof(path), "%s\\threads", argv[1]);
     WIN32_FIND_DATAA fd;
     HANDLE find = FindFirstFileA(strcat(path, "\\*.ctx"), &fd);
@@ -370,6 +629,7 @@ int main(int argc, char **argv)
         do {
             unsigned long tid_num = (unsigned long)atoi(fd.cFileName);
             int wl, ok = 0;
+            int gui_thread = 0;
             uint64_t teb_off;
             char ctxpath[MAX_PATH];
             for (wl = 0; wl < whitelist_count; wl++) if (whitelist[wl] == tid_num) ok = 1;
@@ -397,6 +657,21 @@ int main(int argc, char **argv)
                 GetModuleHandleW(L"ntdll.dll"), "NtWaitForMultipleObjects") + 0x14;
             uint64_t wait_single_rip = (uint64_t)(uintptr_t)GetProcAddress(
                 GetModuleHandleW(L"ntdll.dll"), "NtWaitForSingleObject") + 0x14;
+            uint64_t gui_message_rip = (uint64_t)(uintptr_t)GetProcAddress(
+                GetModuleHandleW(L"win32u.dll"), "NtUserGetMessage") + 0x14;
+            uint64_t alert_wait_rip = (uint64_t)(uintptr_t)GetProcAddress(
+                GetModuleHandleW(L"ntdll.dll"), "NtWaitForAlertByThreadId") + 0x14;
+            if (ctx->Rip == alert_wait_rip) {
+                fprintf(stderr, "  skip thread %s: captured threadpool alert wait\n", fd.cFileName);
+                continue;
+            }
+            if (ctx->Rip == gui_message_rip) {
+                if (!resume_gui_message_wait(ctx)) {
+                    fprintf(stderr, "  skip thread %s: unrecognized GUI message frame\n", fd.cFileName);
+                    continue;
+                }
+                gui_thread = 1;
+            }
             if (ctx->Rip == wait_single_rip && !resume_wait_single_at_game(ctx)) {
                 fprintf(stderr, "  skip thread %s: unrecognized single-wait frame\n", fd.cFileName);
                 continue;
@@ -412,9 +687,8 @@ int main(int argc, char **argv)
                     continue;
                 }
             }
-            if (!address_in_module(ctx->Rip, L"ntdll.dll") &&
-                (ctx->Rip < g_game_code_start || ctx->Rip >= g_game_code_end)) {
-                fprintf(stderr, "  skip thread %s: captured non-ntdll wait\n", fd.cFileName);
+            if (address_in_module(ctx->Rip, L"win32u.dll")) {
+                fprintf(stderr, "  skip thread %s: captured win32u wait\n", fd.cFileName);
                 continue;
             }
             ThreadStart *start = (ThreadStart *)malloc(sizeof(ThreadStart));
@@ -423,6 +697,7 @@ int main(int argc, char **argv)
             LARGE_INTEGER off;
             DWORD old_teb_got = 0;
             if (!start) continue;
+            start->gui_thread = gui_thread;
             memcpy(&start->ctx, ctx, sizeof(CONTEXT));
             _snprintf(mpath, sizeof(mpath), "%s\\memory.bin", argv[1]);
             mf = CreateFileA(mpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -439,13 +714,26 @@ int main(int argc, char **argv)
                 free(start);
                 continue;
             }
-            fprintf(stderr, "  resume tid %lu\n", (unsigned long)tid);
-            ResumeThread(th);
+            fprintf(stderr, "  prepared tid %lu\n", (unsigned long)tid);
             restored_threads[tcount] = th;
             restored_ids[tcount] = tid_num;
             tcount++;
         } while (FindNextFileA(find, &fd));
         FindClose(find);
+    }
+    {
+        uint32_t ridx;
+        replace_render_device(argv[1]);
+        for (ridx = 0; ridx < count; ridx++) {
+            Region *r = &regions[ridx];
+            DWORD oldp;
+            if (r->base < g_game_code_start || r->base >= g_game_code_end) continue;
+            if (!VirtualProtect((LPVOID)(uintptr_t)r->base, r->size, prot_from_ckpt(r->protect), &oldp) && protect_failed++ < 20) {
+                fprintf(stderr, "  final protect FAIL base 0x%llx size 0x%llx protect 0x%x err %lu\n",
+                    (unsigned long long)r->base, (unsigned long long)r->size, r->protect, GetLastError());
+            }
+        }
+        for (ridx = 0; ridx < tcount; ridx++) ResumeThread(restored_threads[ridx]);
     }
     fprintf(stderr, "restore: %u threads resumed\n", tcount);
     Sleep(5000);

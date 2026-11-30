@@ -250,3 +250,59 @@ A live-image scan of this genuine checkpoint found:
 
 These are genuine retail-renderer facts. The first source-independent retail restore
 is a separate baseline and must not be confused with the demo's 37-thread result.
+
+### Retail restore baseline findings
+
+The first genuine retail runs exposed a portable mapping bug: Windows rejects
+`PAGE_WRITECOPY`/`PAGE_EXECUTE_WRITECOPY` through `VirtualProtect` on the restored
+private allocations, leaving pages at their allocation protection. A standalone
+allocation test reproduced this. The restore now translates write-copy pages to
+`PAGE_READWRITE` and `PAGE_EXECUTE_READWRITE`; the retail execute faults are cleared.
+Threads are also all prepared suspended before any resume, with image protections
+reapplied before the resume pass.
+
+Two `NtAlertThreadByThreadIdEx` paths remain checkpoint-skipped. Captured
+`NtWaitForAlertByThreadId` threadpool workers subsequently hit process-specific
+host GS cookies and are excluded from the current baseline. Reconstructing work
+items rather than replaying `ntdll` worker frames remains necessary; this is not
+a final threading design.
+
+### Stable retail baseline
+
+After translating write-copy protections and excluding captured threadpool alert
+waits, the genuine retail restore resumed **19 threads for the full 60-second
+window with no in-window exception**. No window was created. Several threads
+advanced and re-entered waits. The next experiment allows the captured Steam
+overlay continuation associated with retail TID `100484`; raw `win32u` waits remain
+excluded. This is genuine retail code execution, but still not rendering,
+gameplay, or a Denuvo-off playability demonstration.
+
+### Fresh retail D3D11 device
+
+Genuine retail code at RVAs `0x2d60613`/`0x2d60663` calls `D3D11CreateDevice`.
+Its successful outputs are stored through a singleton pointer at image RVA
+`0x4f3c318`: device at `+0x1b8`, immediate context at `+0x1c8`. The restore can
+now create a fresh hardware D3D11 device/context and replace those captured fields.
+A contained 19-thread baseline survived 60 seconds with feature level `0xb000`;
+the old device/context were `0xfafbba0`/`0xfa54138`. This validates object creation
+and replacement only—no swapchain, frame, or gameplay has been produced yet.
+
+The former "overlay" delay-load fault is actually in `physx3_x64.dll` attempting to
+load `PhysX3Common_x64.dll`. Checkpoint-configured DLL preloading is implemented;
+preloading Common alone did not resolve it, so the full PhysX family is the next
+experiment.
+
+### Captured PhysX exports and stable 20-thread run
+
+Resolving PhysX3 delay imports to a freshly loaded Common DLL mixed incompatible
+middleware states and caused a null dereference. Resolving all **213** slots to the
+captured Common image instead preserved one coherent PhysX state. The resulting
+configuration—20 retail threads, captured PhysX exports, and a fresh D3D11
+device/context—completed the full 60-second window with no in-window exception.
+Original TID `100484` advanced to a wait. No window was created.
+
+Retail TID `26140` is a direct `NtUserReleaseCapture` return in a COM-cleanup path.
+A successful continuation was tested, but releasing the captured objects caused heap
+corruption, so that experiment was removed and the thread remains excluded. Retail TID `52192` is captured in
+`NtGdiDdDDISetVidPnSourceOwner`; it remains excluded because display-mode changes
+must not be replayed on the owner's desktop.

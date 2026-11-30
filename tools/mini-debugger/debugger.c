@@ -279,7 +279,16 @@ int main(int argc, char **argv)
                         (unsigned long long)((uint64_t)(uintptr_t)ev.u.Exception.ExceptionRecord.ExceptionAddress - mod.BaseOfImage));
                 }
             }
-            if ((code == 0xc0000005 || code == 0xc0000374 || code == 0xc0000409 || code == 0xc00000fd) && !ev.u.Exception.dwFirstChance && ht) {
+            {
+                MEMORY_BASIC_INFORMATION mbi;
+                memset(&mbi, 0, sizeof(mbi));
+                if (VirtualQueryEx(pi.hProcess, (LPCVOID)(uintptr_t)addr, &mbi, sizeof(mbi))) {
+                    fprintf(stderr, "    fault page state 0x%lx protect 0x%lx type 0x%lx base 0x%p size 0x%llx\n",
+                        (unsigned long)mbi.State, (unsigned long)mbi.Protect, (unsigned long)mbi.Type,
+                        mbi.BaseAddress, (unsigned long long)mbi.RegionSize);
+                }
+            }
+            if ((code == 0xc0000005 || code == 0xc0000374 || code == 0xc0000409 || code == 0xc00000fd || code == 0xc06d007f) && !ev.u.Exception.dwFirstChance && ht) {
                 CONTEXT ctx;
                 ctx.ContextFlags = CONTEXT_FULL;
                 GetThreadContext(ht, &ctx);
@@ -297,10 +306,25 @@ int main(int argc, char **argv)
                         (unsigned long long)ev.u.Exception.ExceptionRecord.ExceptionInformation[1]);
                 }
                 {
-                    DWORD pi;
-                    for (pi = 0; pi < ev.u.Exception.ExceptionRecord.NumberParameters; pi++) {
-                        fprintf(stderr, "    exception parameter[%lu] 0x%llx\n", (unsigned long)pi,
-                            (unsigned long long)ev.u.Exception.ExceptionRecord.ExceptionInformation[pi]);
+                    DWORD param_index;
+                    for (param_index = 0; param_index < ev.u.Exception.ExceptionRecord.NumberParameters; param_index++) {
+                        fprintf(stderr, "    exception parameter[%lu] 0x%llx\n", (unsigned long)param_index,
+                            (unsigned long long)ev.u.Exception.ExceptionRecord.ExceptionInformation[param_index]);
+                    }
+                    if (code == 0xc06d007f && ev.u.Exception.ExceptionRecord.NumberParameters > 0) {
+                        uint64_t delay_info[8];
+                        SIZE_T got = 0;
+                        if (ReadProcessMemory(pi.hProcess,
+                                (LPCVOID)(uintptr_t)ev.u.Exception.ExceptionRecord.ExceptionInformation[0],
+                                delay_info, sizeof(delay_info), &got) && got >= 32) {
+                            char dll[256];
+                            SIZE_T name_got = 0;
+                            memset(dll, 0, sizeof(dll));
+                            if (ReadProcessMemory(pi.hProcess, (LPCVOID)(uintptr_t)delay_info[3],
+                                    dll, sizeof(dll) - 1, &name_got)) {
+                                fprintf(stderr, "    delay-load DLL: %s\n", dll);
+                            }
+                        }
                     }
                 }
                 log_stack(pi.hProcess, ht, &ctx);

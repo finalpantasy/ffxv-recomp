@@ -87,3 +87,18 @@ python -I scan_render_imports.py --checkpoint <checkpoint-directory> --image-bas
 The report contains addresses and metadata only, not game bytes. Direct references
 are not proof that a creation routine was reached or that every indirect renderer
 path has been discovered.
+
+## Checkpoint-local restore configuration
+
+Optional text files keep experiment-specific addresses and dependencies out of the
+published source:
+- `preload_dlls.txt`: DLL names passed to the host loader before resume;
+- `delay_import_bases.txt`: captured image bases whose delay imports should be
+  resolved, optionally with `Dependent.dll=0x<captured-dependent-base>` to use a
+  captured dependency's exports instead of a fresh host module;
+- `render_state.txt`: singleton RVA, device offset, and context offset for the
+  experimental fresh D3D11 device replacement;
+- `skip_threads.txt`: original thread IDs excluded from resume.
+
+These mechanisms are diagnostic. Resolving middleware imports and replacing a D3D
+device does not serialize middleware state or prove correct gameplay.
