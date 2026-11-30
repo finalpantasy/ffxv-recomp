@@ -265,8 +265,8 @@ int main(int argc, char **argv)
                 ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
                 continue;
             }
-            fprintf(stderr, "debugger: EXCEPTION code 0x%lx addr 0x%p first %d\n",
-                (unsigned long)code, ev.u.Exception.ExceptionRecord.ExceptionAddress,
+            fprintf(stderr, "debugger: EXCEPTION tid %lu code 0x%lx addr 0x%p first %d\n",
+                (unsigned long)ev.dwThreadId, (unsigned long)code, ev.u.Exception.ExceptionRecord.ExceptionAddress,
                 ev.u.Exception.dwFirstChance);
             {
                 IMAGEHLP_MODULE64 mod;
@@ -279,7 +279,7 @@ int main(int argc, char **argv)
                         (unsigned long long)((uint64_t)(uintptr_t)ev.u.Exception.ExceptionRecord.ExceptionAddress - mod.BaseOfImage));
                 }
             }
-            if ((code == 0xc0000005 || code == 0xc0000409 || code == 0xc00000fd) && !ev.u.Exception.dwFirstChance && ht) {
+            if ((code == 0xc0000005 || code == 0xc0000374 || code == 0xc0000409 || code == 0xc00000fd) && !ev.u.Exception.dwFirstChance && ht) {
                 CONTEXT ctx;
                 ctx.ContextFlags = CONTEXT_FULL;
                 GetThreadContext(ht, &ctx);
@@ -295,6 +295,13 @@ int main(int argc, char **argv)
                         ev.u.Exception.ExceptionRecord.ExceptionInformation[0] == 8 ? "execute" :
                         ev.u.Exception.ExceptionRecord.ExceptionInformation[0] ? "write" : "read",
                         (unsigned long long)ev.u.Exception.ExceptionRecord.ExceptionInformation[1]);
+                }
+                {
+                    DWORD pi;
+                    for (pi = 0; pi < ev.u.Exception.ExceptionRecord.NumberParameters; pi++) {
+                        fprintf(stderr, "    exception parameter[%lu] 0x%llx\n", (unsigned long)pi,
+                            (unsigned long long)ev.u.Exception.ExceptionRecord.ExceptionInformation[pi]);
+                    }
                 }
                 log_stack(pi.hProcess, ht, &ctx);
             }

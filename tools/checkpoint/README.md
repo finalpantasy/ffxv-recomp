@@ -27,14 +27,22 @@ Build with MSVC using `build-restore.bat`, then invoke through the contained
 mini-debugger:
 
 ```
-debugger.exe "restore.exe <checkpoint-directory>"
+debugger.exe "restore.exe <checkpoint-directory> [authorized-source-pid]"
 ```
 
-The restore prototype groups overlapping 64 KB-aligned reservations, reads all
-checkpoint offsets as 64-bit values, restores captured TEB/TLS state, and resumes
-only explicitly whitelisted threads with complete TEB records. It samples restored
-thread instruction pointers after five seconds and terminates its own host after
-one minute.
+The optional source PID enables experimental duplication of one recognized wait
+group; omit it when no live source is available. The restore groups overlapping
+64 KB-aligned reservations, reads all checkpoint offsets as 64-bit values, and
+resumes only explicitly whitelisted threads with complete TEB records. A thread
+entry trampoline installs captured TEB/TLS state after Windows finishes thread
+initialization, then uses `RtlRestoreContext`. Recognized pending host waits can be
+converted into explicit game continuations; their synthetic return values are
+research approximations, not faithful behavior.
+
+`skip_threads.txt` in the checkpoint directory lists original thread IDs to exclude
+(for example, an audio-service worker for a muted experiment). The tool samples
+restored thread instruction pointers after five seconds and terminates its own host
+after one minute.
 
 ## Limits
 

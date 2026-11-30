@@ -184,3 +184,38 @@ sites: four `NtWaitForSingleObject`, seven `NtWaitForAlertByThreadId`, and one
 kernel-handle/loader-state reconciliation and more complete thread capture, not
 repairing another game instruction fault. No gameplay, rendering, or Denuvo-network
 verification has been achieved yet.
+
+### Complete capture and host-frame cookie finding
+
+The upgraded capture suspended and recorded all **137 accessible threads**, recovered
+**137 TEBs**, and identified **38 game-frame candidates**. `dump_handles.py` also
+recovered a validated 1,444-entry handle table. A five-handle wait was traced to a
+seven-object owner in game heap memory, and source-assisted duplication succeeded,
+but the following fastfail remained.
+
+Fastfail subcode `2` localized the failure to **KernelBase's own GS cookie** in its
+`WaitForMultipleObjectsEx` frame. Host DLL cookies are process-specific, so captured
+host-DLL frames cannot simply be resumed in a new process even when their handles
+are duplicated. The restore prototype can instead emulate the wait epilogue, restore
+the saved nonvolatile registers, and continue at the game caller with an explicit
+wait result. This cleared the multi-wait GS fault and entered game code. Similar
+host-frame transitions are required for other wait classes. These synthesized wait
+results are diagnostic approximations, not one-to-one behavior or a final design.
+
+The entry trampoline moved the next boundary from `__chkstk` to the audio-session
+worker. Its `0xC0000374` heap failure contains `AudioSes.DLL` return addresses; both
+host-PEB and captured-PEB variants fail identically, so this is audio service/heap
+state rather than PEB selection. A checkpoint-local `skip_threads.txt` now excludes
+that worker for muted restore experiments. This does not establish a final audio
+solution; audio objects will need reconstruction or a fresh audio-device path.
+
+### Muted 36-thread restore milestone
+
+With the entry trampoline and the audio/GUI exclusions, the contained restore
+resumed **36 threads and completed the full 60-second window with no in-window
+exception**. Five-second samples show several threads advanced from their captured
+continuations and then entered new waits; the repaired multi-wait thread also
+returned to a wait using its duplicated object group. No window was created and no
+rendering path started. The GUI thread and audio-service worker remain excluded,
+so this is a native checkpoint-execution milestone, not gameplay or a playable
+build.
