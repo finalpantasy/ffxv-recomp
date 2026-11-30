@@ -73,3 +73,17 @@ reference counts; no kernel object pointers or game bytes are included.
 Handle metadata alone does not make handles portable. A source-assisted experiment
 may duplicate handles while the authorized source process exists, but the final
 restore must reconstruct required objects or provide translating API wrappers.
+
+## Live rendering import scan
+
+`scan_render_imports.py` reads a checkpoint without executing it, identifies the
+captured D3D11/DXGI modules, finds selected export pointers in a chosen PE image,
+and resolves direct RIP-relative call/jump references to those slots:
+
+```
+python -I scan_render_imports.py --checkpoint <checkpoint-directory> --image-base <hex-base> --out <new-report.json>
+```
+
+The report contains addresses and metadata only, not game bytes. Direct references
+are not proof that a creation routine was reached or that every indirect renderer
+path has been discovered.

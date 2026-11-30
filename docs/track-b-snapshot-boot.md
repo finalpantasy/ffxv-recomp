@@ -1,5 +1,17 @@
 # Track B — snapshot boot from the licensed post-Denuvo process
 
+> **Target-identity correction (verified 2026-11-30):** PID 23272 is the official
+> **demo**, revision 1142428, a 74,415,608-byte executable with SHA-256
+> `989222d7398b7d9ec157c63b0616157faba03558dc16a988c437536eee08dd2f`.
+> Consequently `snapshot-late-20261130`, `ckpt-20261130`, and
+> `ckpt-20261130-full` are demo captures, not retail captures. The 37-thread restore
+> below is a demo-reference tooling milestone only. Earlier interpretations that
+> Denuvo rewrote/relocated retail `.text` or reused retail startup pages were based
+> on a cross-build retail-file/demo-process comparison and are **not established**.
+> The genuine retail target is revision 1287370, 252,818,928 bytes, SHA-256
+> `78d29c1cbce8b94bf1e0fa2b67053a24521a8c49b763d487c1da29f63dca0c8c`.
+> Retail post-Denuvo state still needs to be captured and restored.
+
 Primary line after Track D closed (demo environmentally broken). Idea: stop fighting
 Denuvo at runtime in the recomp. Let the **licensed** game finish Denuvo, then harvest
 its decrypted state and boot the recomp from that. Protection never runs in our world.
@@ -219,3 +231,22 @@ returned to a wait using its duplicated object group. No window was created and 
 rendering path started. The GUI thread and audio-service worker remain excluded,
 so this is a native checkpoint-execution milestone, not gameplay or a playable
 build.
+
+## Genuine retail capture (2026-11-30)
+
+The retail target was independently verified at revision 1287370 with SHA-256
+`78d29c1cbce8b94bf1e0fa2b67053a24521a8c49b763d487c1da29f63dca0c8c`.
+It launched under the contained debugger, became responsive, and had every window
+parked offscreen. Its new checkpoint is `analysis/ckpt-retail-20261130/`:
+**6,152,224,768 bytes in 16,564 regions, 157 TEBs, 40 game-frame candidates,
+and 1,958 handle records**. The launched retail process was stopped after capture;
+the owner's demo process was not touched.
+
+A live-image scan of this genuine checkpoint found:
+- `D3D11CreateDevice` at import slot `0x143067d30`, referenced by the import jump at
+  retail RVA `0x2e21f0c`;
+- `CreateDXGIFactory1` at slot `0x143067d40`, referenced by the jump at
+  retail RVA `0x2e21f12`.
+
+These are genuine retail-renderer facts. The first source-independent retail restore
+is a separate baseline and must not be confused with the demo's 37-thread result.
