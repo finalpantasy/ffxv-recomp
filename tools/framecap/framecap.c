@@ -221,10 +221,30 @@ static int patch_iat(unsigned char *image, const char *dll, const char *func, vo
     return 0;
 }
 
+static void neuter_display_apis(void)
+{
+    /* In-process display containment: the fullscreen mode change becomes a
+     * no-op the game believes succeeded. No debugger required. */
+    static const char *apis[] = { "SetDisplayConfig", "ChangeDisplaySettingsW", "ChangeDisplaySettingsExW" };
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    unsigned i;
+    if (!u32) u32 = LoadLibraryW(L"user32.dll");
+    if (!u32) return;
+    for (i = 0; i < 3; i++) {
+        unsigned char *p = (unsigned char *)GetProcAddress(u32, apis[i]);
+        DWORD oldp;
+        if (!p) continue;
+        VirtualProtect(p, 3, PAGE_EXECUTE_READWRITE, &oldp);
+        p[0] = 0x33; p[1] = 0xC0; p[2] = 0xC3;  /* xor eax,eax; ret */
+        VirtualProtect(p, 3, oldp, &oldp);
+    }
+}
+
 static void install(void)
 {
     unsigned char *image = (unsigned char *)GetModuleHandleW(NULL);
     int n = 0;
+    neuter_display_apis();
     n += patch_iat(image, "d3d11.dll", "D3D11CreateDeviceAndSwapChain", &create_hook, (void **)&g_orig_create);
     n += patch_iat(image, "d3d11.dll", "D3D11CreateDevice", &device_hook, (void **)&g_orig_device);
     n += patch_iat(image, "dxgi.dll", "CreateDXGIFactory", &factory_hook, (void **)&g_orig_factory);

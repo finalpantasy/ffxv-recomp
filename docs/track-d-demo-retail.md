@@ -90,6 +90,29 @@ Steam (`steam.exe -applaunch 671210`, the known-good environment from earlier
 sessions) with containment applied only to the game process (neutering Steam
 itself crashes it, fixed by scoping to the game PID).
 
+## Update: the demo itself is broken on this system now (environmental)
+
+Decisive controls all agree: **exactly 427 black frames then death**, in every
+environment — debugger / plain launch, neutered / real display APIs, own dir /
+retail dir, patched exe / pristine exe. The pristine demo also quit instantly
+without any of my tooling. So this is NOT the patches, NOT the debugger, NOT
+neutering, NOT retail data: the demo stopped working on this machine between
+the earlier sessions (verified playable Nov 19-21) and now. The leading
+explanation is a Steam availability/entitlement change for the demo AppID
+(delisting or a Steam client behavior change): SteamAPI_Init succeeds, but no
+content is ever loaded (no data reads at all) before the fixed ~15 s death.
+
+The injection toolchain is now debugger-free: `tools/framecap/injector.c` polls
+for the game process and injects framecap.dll (which self-neuters display APIs
+and forces windowed swapchains), so Steam's anti-debug is never tripped.
+Scoped to the demo copy only — an early version injected into the owner's
+running retail game; that is fixed and documented here to avoid repeats.
+
+Next probes: (1) demo log files under the save dir for an availability message;
+(2) watch ISteamUser::BIsSubscribedApp / ISteamApps availability vtable calls
+and patch the failing entitlement check; (3) if the demo is simply dead, Track B
+(snapshot boot from the licensed retail process) becomes the primary line.
+
 ## Next steps
 
 1. Windows.Graphics.Capture capture of the offscreen window (title screen frame).
