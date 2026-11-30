@@ -56,6 +56,24 @@ startup is done.** Consequences:
   Variant (a) reuses the existing dumps and the licensed_overrides lineage and
   is the practical next step.
 
+## Late-snapshot `.link` analysis (2026-11-30)
+
+Reconstructed the late `.link` table from the snapshot (65 committed regions,
+88,674,304 bytes — map/filter math verified exact):
+- **240,176 slots hold final `image_base + rva` values** (the easy, already-
+  resolved in-image table entries). These are authoritative and can replace
+  name-based resolution for that subset.
+- **The hard import-thunk slots stay encoded even late** — e.g. `0x30665a8`
+  (`0xbc966e924993da96`), `0x3067370` (`0x5003e6c9d0`), `0x30665d8`
+  (`0x25444975835b814a`), `0x3067920` (`0x7803e6d59c`). None match the known
+  `rol(E,4)^K` transform. The game decodes these at each use through its Denuvo
+  decode wrappers, so a passive dump cannot resolve them.
+- Next step for those: **use-time decode harvest** — instrument the licensed
+  process at each thunk (Frida, read-only where possible) and record the actual
+  dispatch target (`read64(slot) - image_base` at the call) to build an
+  authoritative slot->RVA table. This replaces the guesswork that produced the
+  wrong-base composite family.
+
 ## First concrete step
 
 Diff the late snapshot against the early dumps to enumerate (a) newly decrypted code
