@@ -64,6 +64,7 @@ static Breakpoint g_createfile_bp;
 static Breakpoint g_watch[8];
 static int g_watch_count;
 static unsigned g_cf_hits;
+static DWORD g_game_pid;
 static DWORD g_pids[16];
 static int g_pid_count;
 static void pid_add(DWORD pid)
@@ -223,10 +224,21 @@ int main(int argc, char **argv)
                 ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
                 continue;
             }
-            fprintf(stderr, "debugger: EXCEPTION code 0x%lx\naddr 0x%p first %d\n",
+            fprintf(stderr, "debugger: EXCEPTION code 0x%lx addr 0x%p first %d\n",
                 (unsigned long)code, ev.u.Exception.ExceptionRecord.ExceptionAddress,
                 ev.u.Exception.dwFirstChance);
-            if (code == 0xc0000409 && !ev.u.Exception.dwFirstChance && ht) {
+            {
+                IMAGEHLP_MODULE64 mod;
+                memset(&mod, 0, sizeof(mod));
+                mod.SizeOfStruct = sizeof(mod);
+                if (SymGetModuleInfo64(pi.hProcess, (DWORD64)(uintptr_t)ev.u.Exception.ExceptionRecord.ExceptionAddress, &mod)) {
+                    const char *slash = strrchr(mod.ImageName, '\\');
+                    fprintf(stderr, "    exception module: %s + 0x%llx\n",
+                        slash ? slash + 1 : mod.ImageName,
+                        (unsigned long long)((uint64_t)(uintptr_t)ev.u.Exception.ExceptionRecord.ExceptionAddress - mod.BaseOfImage));
+                }
+            }
+            if ((code == 0xc0000409 || code == 0xc00000fd) && !ev.u.Exception.dwFirstChance && ht) {
                 CONTEXT ctx;
                 ctx.ContextFlags = CONTEXT_FULL;
                 GetThreadContext(ht, &ctx);
@@ -260,7 +272,7 @@ int main(int argc, char **argv)
              * SetDisplayConfig / ChangeDisplaySettings(W/ExW) become
              * `return 0` (SUCCESS), so the game's fullscreen switch is a
              * no-op it believes succeeded. */
-            if (strstr(image_name, "user32.dll") && !GetEnvironmentVariableA("DBG_NO_NEUTER", NULL, 0)) {
+            if (ev.dwProcessId == g_game_pid && strstr(image_name, "user32.dll") && !GetEnvironmentVariableA("DBG_NO_NEUTER", NULL, 0)) {
                 static const char *display_apis[] = {
                     "SetDisplayConfig", "ChangeDisplaySettingsW", "ChangeDisplaySettingsExW"
                 };
@@ -298,8 +310,39 @@ int main(int argc, char **argv)
             }
             break;
         }
-        case CREATE_PROCESS_DEBUG_EVENT:
+        case CREATE_PROCESS_DEBUG_EVENT: {
+            HANDLE hp = ev.u.CreateProcessInfo.hProcess;
+            char exe_name[MAX_PATH] = "";
+            int is_game;
             pid_add(ev.dwProcessId);
+            GetModuleFileNameExA(hp, NULL, exe_name, MAX_PATH);
+            _strlwr(exe_name);
+            is_game = strstr(exe_name, "ffxv") != NULL;
+            if (is_game) g_game_pid = ev.dwProcessId;
+            /* Inject the frame-capture DLL before the game creates its
+             * swapchain (kernel32 is already mapped at the initial break). */
+            {
+                const char *dll = "F:\\AI\\Recomps\\final-fantasy-xv\\generated\\runtime-oep\\framecap.dll";
+                DWORD attr = GetFileAttributesA(dll);
+                if (attr != INVALID_FILE_ATTRIBUTES && is_game) {
+                    SIZE_T len = strlen(dll) + 1;
+                    LPVOID mem = VirtualAllocEx(hp, NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    if (mem) {
+                        SIZE_T rw = 0;
+                        WriteProcessMemory(hp, mem, dll, len, &rw);
+                        {
+                            HANDLE rt = CreateRemoteThread(hp, NULL, 0,
+                                (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryA"),
+                                mem, 0, NULL);
+                            if (rt) {
+                                WaitForSingleObject(rt, 5000);
+                                CloseHandle(rt);
+                                fprintf(stderr, "debugger: framecap injected\n");
+                            }
+                        }
+                    }
+                }
+            }
             /* gate watches: return values around the Steam init wrapper */
             {
                 static const struct { uint64_t rva; const char *tag; } watches[] = {
@@ -309,13 +352,13 @@ int main(int argc, char **argv)
                 };
                 uint64_t base = (uint64_t)(uintptr_t)ev.u.CreateProcessInfo.lpBaseOfImage;
                 unsigned wi;
-                for (wi = 0; wi < 3 && g_watch_count < 8; wi++) {
+                for (wi = 0; is_game && wi < 3 && g_watch_count < 8; wi++) {
                     Breakpoint *bp = &g_watch[g_watch_count++];
                     memset(bp, 0, sizeof(*bp));
                     bp->addr = base + watches[wi].rva;
                     bp->tag = watches[wi].tag;
                     bp->one_shot = 1;
-                    plant(pi.hProcess, bp);
+                    plant(hp, bp);
                 }
                 fprintf(stderr, "debugger: %d gate watches planted (base 0x%llx)\n", g_watch_count,
                     (unsigned long long)base);
@@ -327,21 +370,23 @@ int main(int argc, char **argv)
                 typedef struct { PVOID Reserved1; PVOID PebBaseAddress; PVOID Reserved2[2]; ULONG_PTR UniqueProcessId; PVOID Reserved3; } PBI;
                 NtQIP qip = (NtQIP)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
                 PBI pbi;
-                if (qip && qip(pi.hProcess, 0 /*ProcessBasicInformation*/, &pbi, sizeof(pbi), NULL) == 0) {
+                if (qip && qip(hp, 0 /*ProcessBasicInformation*/, &pbi, sizeof(pbi), NULL) == 0) {
                     SIZE_T rw = 0;
                     unsigned char being_debugged = 0;
                     unsigned int global_flag = 0;
-                    WriteProcessMemory(pi.hProcess, (LPVOID)((uintptr_t)pbi.PebBaseAddress + 2), &being_debugged, 1, &rw);
-                    if (ReadProcessMemory(pi.hProcess, (LPCVOID)((uintptr_t)pbi.PebBaseAddress + 0xBC), &global_flag, 4, &rw)) {
+                    WriteProcessMemory(hp, (LPVOID)((uintptr_t)pbi.PebBaseAddress + 2), &being_debugged, 1, &rw);
+                    if (ReadProcessMemory(hp, (LPCVOID)((uintptr_t)pbi.PebBaseAddress + 0xBC), &global_flag, 4, &rw)) {
                         global_flag &= ~0x70u;
-                        WriteProcessMemory(pi.hProcess, (LPVOID)((uintptr_t)pbi.PebBaseAddress + 0xBC), &global_flag, 4, &rw);
+                        WriteProcessMemory(hp, (LPVOID)((uintptr_t)pbi.PebBaseAddress + 0xBC), &global_flag, 4, &rw);
                     }
                     fprintf(stderr, "debugger: anti-debug flags cleared (PEB %p)\n", pbi.PebBaseAddress);
                 } else {
                     fprintf(stderr, "debugger: could not clear anti-debug flags\n");
                 }
             }
+            (void)is_game;
             break;
+        }
         case CREATE_THREAD_DEBUG_EVENT:
             break;
         case EXIT_THREAD_DEBUG_EVENT:

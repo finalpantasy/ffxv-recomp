@@ -67,6 +67,29 @@ and plants watch breakpoints at arbitrary RVAs to capture return values.
   (no `datas/*.ebex` reads in the trace in either directory) — add `CreateFile2` /
   mapping-level tracing to confirm retail packs are actually read.
 
+## Update (later same day): frame capture built; new boundary
+
+`tools/framecap/` (injected DLL, IAT hooks + Present vtable hook) captures REAL
+backbuffers to BMP. Two non-obvious lessons baked in:
+
+- COM vtables are **shared across instances** — re-hooking a factory/swapchain
+  captured our own hook as the original and recursed to a stack overflow.
+  Both hook installers now no-op if the slot already holds our hook.
+- Prologue patching adjacent DLL exports is fragile; patching only the game's
+  own IAT slots is clean and leaves DLL code untouched.
+
+With capture working, the game (both directories, both neuter states, forced
+windowed or not) presents **~427 black frames over ~15 s, then dies with
+0xC00000FD (stack overflow) at a fixed ntdll site**. No game-data file is ever
+opened (no BuildInfo/datas/movie reads), and NVIDIA profile probes are the last
+meaningful file activity. Ruled out: Steam gates (all pass), display neutering
+(identical with it off), retail data (identical in own dir). Working hypothesis:
+the game never reaches content init in the direct-launch environment and a
+loading-path recursion eventually overflows — next test is launching THROUGH
+Steam (`steam.exe -applaunch 671210`, the known-good environment from earlier
+sessions) with containment applied only to the game process (neutering Steam
+itself crashes it, fixed by scoping to the game PID).
+
 ## Next steps
 
 1. Windows.Graphics.Capture capture of the offscreen window (title screen frame).
