@@ -91,6 +91,16 @@ executes patched, ordinary code — and the late snapshot is the only source of 
 The `.link` slots holding non-pointer values (`0x500000000`, `0x5003e6c9d0`) are
 likewise inert obfuscation leftovers, not live dispatch state.
 
+Correction (same day, after trying the merge): the runtime also RELOCATES code.
+At `0x2e23028` the file holds an obfuscated slot-thunk while the live process
+holds a real accessor thunk; at `0x2eda000`/`0x3000000` the file holds real
+accessor code while the live process holds zeros/strings. So a file-overlay
+merge is a chimera (decoys replaced, but blanked-out file code kept). The lift
+must be **live-only**, and the file's `.pdata` no longer describes function
+boundaries — function discovery has to be redone on the live image. The on-disk
+.text is part decoy, part relocated-original; the live image is the only
+authoritative layout.
+
 New plan (supersedes use-time decode harvest):
 1. **Lift from the late-phase licensed memory image**, not the on-disk PE.
    Reconstruct a full image: snapshot regions at their RVAs, on-disk bytes only
