@@ -6,12 +6,14 @@ included.
 
 ## Capture
 
-`checkpoint.py` captures committed readable process regions and thread contexts. It
-briefly suspends threads for a more consistent snapshot, then resumes them. Run it
-only against your own authorized process:
+`checkpoint.py` captures committed readable process regions, thread contexts, and
+TEB locations. It suspends every accessible thread for capture consistency and
+resumes them afterward, so expect the target to pause during the dump. The capture
+process sets itself to BelowNormal priority and refuses to reuse an output
+directory. Run it only against your own authorized process:
 
 ```
-python -I checkpoint.py --pid <pid> --out <new-checkpoint-directory>
+python -I checkpoint.py --pid <pid> --out <new-checkpoint-directory> --image-base <hex-base> --image-size <hex-code-span>
 ```
 
 The checkpoint directory contains `manifest.bin`, `memory.bin`, per-thread `.ctx`
@@ -45,3 +47,21 @@ separate distribution rights.
 Never run a graphical restored target uncontained. The companion debugger neuters
 display-mode changes and parks debuggee windows offscreen; do not bypass those
 controls.
+
+## Handle metadata
+
+`dump_handles.py` uses the per-process `ProcessHandleInformation` native query:
+
+```
+python -I dump_handles.py --pid <pid> --out <new-handles.json>
+```
+
+The decoder follows System Informer's public
+[`phnt` definitions](https://github.com/winsiderss/systeminformer/blob/master/phnt/include/ntpsapi.h):
+a 16-byte snapshot header followed by 40-byte `PROCESS_HANDLE_TABLE_ENTRY_INFO`
+records on x64. Output includes handle values, access masks, type indices, and
+reference counts; no kernel object pointers or game bytes are included.
+
+Handle metadata alone does not make handles portable. A source-assisted experiment
+may duplicate handles while the authorized source process exists, but the final
+restore must reconstruct required objects or provide translating API wrappers.
