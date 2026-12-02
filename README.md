@@ -1,10 +1,10 @@
-# FFXV Recomp
+# FFXV Recomp · Final Fantasy XV Windows Edition
+
+> **Status: early. Not playable yet.** Tooling and verified milestones live here; the game itself does not. See [Current state](#current-state) and [Roadmap](#roadmap).
 
 A static x86-64 recompilation of Final Fantasy XV Windows Edition to portable C, with a clean-room runtime, a modern renderer, and a modding system that can touch *anything* in the game.
 
 The end state: one portable executable that runs the retail game one-to-one with the original — same gameplay, content, world, saves — but faster, on more platforms, with Denuvo completely gone, and with documented data-driven interfaces so modders can add or replace weapons, enemies, drops, maps, world connections, quests, characters, voices, music, graphics, lighting, and arbitrary behavior.
-
-> **Status: early. Not playable yet.** Tooling and verified milestones live here; the game itself does not. See [Current state](#current-state) and [Roadmap](#roadmap).
 
 ## Why
 
