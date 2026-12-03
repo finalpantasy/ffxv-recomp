@@ -7,6 +7,7 @@
  * Build: cl /nologo /O2 restore.c /Fe:restore.exe
  * Usage: restore.exe <checkpoint-dir>
  */
+#define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
 #include <stdio.h>
@@ -21,6 +22,8 @@ typedef struct {
 static uint64_t g_game_code_start, g_game_code_end;
 static ID3D11Device *g_fresh_device;
 static ID3D11DeviceContext *g_fresh_context;
+static IDXGISwapChain *g_fresh_swapchain;
+static HWND g_fresh_window;
 
 typedef struct {
     CONTEXT ctx;
@@ -75,23 +78,103 @@ static int read64_checked(uint64_t address, uint64_t *value)
     return 1;
 }
 
+static LRESULT CALLBACK restore_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+static HRESULT create_fresh_swapchain(void)
+{
+    WNDCLASSEXW window_class;
+    DXGI_SWAP_CHAIN_DESC desc;
+    IDXGIDevice *dxgi_device = NULL;
+    IDXGIAdapter *adapter = NULL;
+    IDXGIFactory *factory = NULL;
+    HRESULT hr;
+    memset(&window_class, 0, sizeof(window_class));
+    window_class.cbSize = sizeof(window_class);
+    window_class.lpfnWndProc = restore_window_proc;
+    window_class.hInstance = GetModuleHandleW(NULL);
+    window_class.lpszClassName = L"FFXVRestoreWindow";
+    if (!RegisterClassExW(&window_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return HRESULT_FROM_WIN32(GetLastError());
+    g_fresh_window = CreateWindowExW(0, window_class.lpszClassName, L"FFXV Restore",
+        WS_OVERLAPPEDWINDOW, -3000, -3000, 1280, 720, NULL, NULL,
+        window_class.hInstance, NULL);
+    if (!g_fresh_window) return HRESULT_FROM_WIN32(GetLastError());
+    hr = ID3D11Device_QueryInterface(g_fresh_device, &IID_IDXGIDevice, (void **)&dxgi_device);
+    if (SUCCEEDED(hr)) hr = IDXGIDevice_GetAdapter(dxgi_device, &adapter);
+    if (SUCCEEDED(hr)) hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory, (void **)&factory);
+    memset(&desc, 0, sizeof(desc));
+    desc.BufferDesc.Width = 1280;
+    desc.BufferDesc.Height = 720;
+    desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.BufferDesc.RefreshRate.Numerator = 60;
+    desc.BufferDesc.RefreshRate.Denominator = 1;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.OutputWindow = g_fresh_window;
+    desc.Windowed = TRUE;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    if (SUCCEEDED(hr)) hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)g_fresh_device, &desc, &g_fresh_swapchain);
+    if (factory) IUnknown_Release(factory);
+    if (adapter) IUnknown_Release(adapter);
+    if (dxgi_device) IUnknown_Release(dxgi_device);
+    if (FAILED(hr)) {
+        fprintf(stderr, "  fresh swapchain failed 0x%lx\n", (unsigned long)hr);
+        return hr;
+    }
+    fprintf(stderr, "  fresh swapchain 0x%p vtable 0x%p window 0x%p\n",
+        (void *)g_fresh_swapchain, *(void **)g_fresh_swapchain, (void *)g_fresh_window);
+    return S_OK;
+}
+
+static void replace_configured_swapchains(const char *checkpoint_dir)
+{
+    char path[MAX_PATH];
+    char buffer[4096];
+    HANDLE file;
+    DWORD got = 0;
+    if (!g_fresh_swapchain) return;
+    _snprintf(path, sizeof(path), "%s\\swapchain_replacements.txt", checkpoint_dir);
+    file = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return;
+    ReadFile(file, buffer, sizeof(buffer) - 1, &got, NULL);
+    buffer[got] = 0;
+    CloseHandle(file);
+    char *line = strtok(buffer, "\r\n");
+    while (line) {
+        uint64_t address = strtoull(line, NULL, 0);
+        uint64_t old_swapchain;
+        if (read64_checked(address, &old_swapchain)) {
+            write_pointer(address, (uint64_t)(uintptr_t)g_fresh_swapchain);
+            fprintf(stderr, "  replaced swapchain reference 0x%llx: 0x%llx -> 0x%p\n",
+                (unsigned long long)address, (unsigned long long)old_swapchain, (void *)g_fresh_swapchain);
+        }
+        line = strtok(NULL, "\r\n");
+    }
+}
+
 static int replace_render_device(const char *checkpoint_dir)
 {
     char path[MAX_PATH];
     char buffer[256];
     HANDLE file;
     DWORD got = 0;
-    unsigned long long singleton_rva, device_offset, context_offset;
+    unsigned long long singleton_rva, device_offset, context_offset, window_offset = 0xFFFFFFFFFFFFFFFFULL;
     uint64_t singleton, old_device, old_context;
     D3D_FEATURE_LEVEL feature_level;
     HRESULT hr;
+    int parsed;
     _snprintf(path, sizeof(path), "%s\\render_state.txt", checkpoint_dir);
     file = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) return 0;
     ReadFile(file, buffer, sizeof(buffer) - 1, &got, NULL);
     buffer[got] = 0;
     CloseHandle(file);
-    if (sscanf(buffer, "%llx %llx %llx", &singleton_rva, &device_offset, &context_offset) != 3) return 0;
+    parsed = sscanf(buffer, "%llx %llx %llx %llx", &singleton_rva, &device_offset, &context_offset, &window_offset);
+    if (parsed < 3) return 0;
     if (!read64_checked(g_game_code_start + singleton_rva, &singleton) ||
         !read64_checked(singleton + device_offset, &old_device) ||
         !read64_checked(singleton + context_offset, &old_context)) {
@@ -111,6 +194,16 @@ static int replace_render_device(const char *checkpoint_dir)
         "  fresh D3D11 device 0x%p context 0x%p feature 0x%x; replaced device 0x%llx context 0x%llx\n",
         (void *)g_fresh_device, (void *)g_fresh_context, (unsigned)feature_level,
         (unsigned long long)old_device, (unsigned long long)old_context);
+    create_fresh_swapchain();
+    if (window_offset != 0xFFFFFFFFFFFFFFFFULL && g_fresh_window) {
+        uint64_t old_window;
+        if (read64_checked(singleton + window_offset, &old_window)) {
+            *(uint64_t *)(uintptr_t)(singleton + window_offset) = (uint64_t)(uintptr_t)g_fresh_window;
+            fprintf(stderr, "  replaced renderer window 0x%llx -> 0x%p\n",
+                (unsigned long long)old_window, (void *)g_fresh_window);
+        }
+    }
+    replace_configured_swapchains(checkpoint_dir);
     return 1;
 }
 

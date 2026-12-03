@@ -306,3 +306,18 @@ A successful continuation was tested, but releasing the captured objects caused 
 corruption, so that experiment was removed and the thread remains excluded. Retail TID `52192` is captured in
 `NtGdiDdDDISetVidPnSourceOwner`; it remains excluded because display-mode changes
 must not be replayed on the owner's desktop.
+
+### Late retail checkpoint and renderer replacement
+
+`analysis/ckpt-retail-late-20261203/` was captured with the new native C driver:
+6,043,295,744 bytes in 16,527 regions, 153 contexts/TEBs, 39 game-frame candidates,
+and 1,709 handles. A no-file-trace restore validated the fresh D3D11 device/context,
+fresh windowed swapchain, renderer HWND replacement, and the explicit Steam overlay
+swapchain replacement. Fourteen retail threads completed the 60-second window with
+no in-window exception. No game frame was produced; this is still not playability.
+
+Renderer analysis also identified the genuine Present path at retail RVA
+`0x2d83900`, loading its swapchain from renderer object `+0x138` and calling
+`vtable+0x40`. The captured swapchain vtable is unique in each checkpoint, but its
+references are predominantly DXGI/driver state; the custom game wrapper is not yet
+established. No broad replacement of driver-internal pointers is being made.

@@ -38,4 +38,5 @@ debugger.exe "path\to\harness.exe <arguments>"
 ```
 
 Give the target a bounded wall-clock cap. The debugger polls for display
-containment but does not itself impose a run limit.
+containment but does not itself impose a run limit. Set `DBG_NO_CREATEFILE=1` for
+restore runs where file tracing would otherwise dominate driver initialization.

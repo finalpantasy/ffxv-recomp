@@ -388,7 +388,7 @@ int main(int argc, char **argv)
                     si.SizeOfStruct = sizeof(si);
                     if (SymFromName(pi.hProcess, "CreateFileW", &si)) g_createfile_bp.addr = si.Address;
                 }
-                if (g_createfile_bp.addr) {
+                if (g_createfile_bp.addr && !GetEnvironmentVariableA("DBG_NO_CREATEFILE", NULL, 0)) {
                     plant(pi.hProcess, &g_createfile_bp);
                     fprintf(stderr, "debugger: createfile breakpoint armed at 0x%llx\n", (unsigned long long)g_createfile_bp.addr);
                 }

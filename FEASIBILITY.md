@@ -14,7 +14,7 @@ The latest inspection confirms ordinary x86-64 instructions in both `.edata` and
 - Owner goals: better performance, a modern renderer, easier modding, and modding tools.
 - Selected implementation route: static recompilation of `ffxv_s.exe` to portable C/C++, replacing D3D11 and Win32 with portable layers.
 - The previously inspected executable was a 241 MB x86-64 PE built on 2020-10-13.
-- Its section names were scrambled. The 50.7 MB code section was mostly `0xCC` fill, while a 176.8 MB executable `.arch` section had high entropy consistent with protected or virtualized content. The entry point was only a small stub.
+- Its section names were scrambled. The 50.7 MB code section was mostly `0xCC` fill, while a 176.8 MB executable `.arch` section had high entropy consistent with protected or virtualized content. The entry point was only a small stub. **[Corrected 2026-12-03: `.arch` is NOT protected/virtualized — it is plaintext native x86, 99.95% byte-identical runtime vs on-disk, unwind-consistent; entropy ~7 is ordinary compiled code, not encryption. See the verified finding in `AGENTS.md`. The entry stub and the runtime-generated bulk of `.edata` are where the protection actually lives.]**
 - The import inventory was comparatively small: about 630 imports covering Win32, the C runtime, PhysX 3, Bink 2, Steam, and NVIDIA GameWorks/DLSS.
 - FFXV uses the Luminous Engine. Its PC version is already native x86-64; this is not an older-console binary with a small, stable address space that can be translated function by function in the usual N64-style workflow.
 

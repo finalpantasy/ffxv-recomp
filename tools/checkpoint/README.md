@@ -6,15 +6,18 @@ included.
 
 ## Capture
 
-`checkpoint.py` captures committed readable process regions, thread contexts, and
-TEB locations. It suspends every accessible thread for capture consistency and
-resumes them afterward, so expect the target to pause during the dump. The capture
-process sets itself to BelowNormal priority and refuses to reuse an output
-directory. Run it only against your own authorized process:
+`checkpoint.c` is the native C capture driver. It records committed readable process
+regions, thread contexts, and TEB locations. It suspends every accessible thread for
+capture consistency and resumes them afterward, so expect the target to pause during
+the dump. The capture process sets itself to BelowNormal priority and refuses to
+reuse an output directory. Build with `build-checkpoint.bat`, then run it only
+against your own authorized process:
 
 ```
-python -I checkpoint.py --pid <pid> --out <new-checkpoint-directory> --image-base <hex-base> --image-size <hex-code-span>
+checkpoint.exe <pid> <new-checkpoint-directory> <hex-image-base> <hex-image-size>
 ```
+
+Omit the image base and size for a capture without game-frame thread selection.
 
 The checkpoint directory contains `manifest.bin`, `memory.bin`, per-thread `.ctx`
 records, `tebs.bin`, and `restore_threads.txt` when game-frame threads have been
@@ -97,8 +100,24 @@ published source:
   resolved, optionally with `Dependent.dll=0x<captured-dependent-base>` to use a
   captured dependency's exports instead of a fresh host module;
 - `render_state.txt`: singleton RVA, device offset, and context offset for the
-  experimental fresh D3D11 device replacement;
+  experimental fresh D3D11 device replacement, with an optional fourth renderer
+  window-offset field;
+- `swapchain_replacements.txt`: explicit captured qword addresses replaced with the
+  fresh windowed swapchain pointer;
 - `skip_threads.txt`: original thread IDs excluded from resume.
 
 These mechanisms are diagnostic. Resolving middleware imports and replacing a D3D
 device does not serialize middleware state or prove correct gameplay.
+
+## Native analysis helpers
+
+The C helpers mmap `memory.bin` and avoid loading multi-gigabyte captures into a
+scripting runtime:
+- `scan_qword.exe <checkpoint-dir> <hex-qword>` finds exact eight-byte values;
+- `read_ckpt.exe <checkpoint-dir> <hex-address> <hex-size>` prints qwords at a
+  captured virtual address;
+- `list_modules.exe <checkpoint-dir> [name-substring]` inventories captured PE
+  images and export names.
+
+Build them with their corresponding `build-*.bat` files. All new analysis tooling
+in this project is C or Odin rather than Python.

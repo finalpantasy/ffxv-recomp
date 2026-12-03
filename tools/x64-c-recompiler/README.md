@@ -16,6 +16,8 @@ python -m venv .venv
 
 The test assembles the original fixtures into a DLL, lifts four exports, and compares the native functions with the generated C compiled at `/Od` and `/O2` using edge cases and seeded random inputs. Rejection tests check the diagnostics and output files.
 
+On this workspace, `run-differential-tests.bat` initializes MSVC and runs both the fast-ABI and full CPU-context suites. Set `PYTHON` to the shared environment's interpreter when the local `.venv` is absent.
+
 ## Generate a C file
 
 Run from the project root. Use a fresh `demo` folder.
